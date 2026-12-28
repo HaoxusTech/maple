@@ -8,7 +8,17 @@ Maple aims to let organizations configure permissions, review actions and inspec
 
 Maple is being built as a persistent personal agent: one that helps you organize tasks, remembers what you choose to share, and carries useful context across conversations.
 
-In Slack, you can ask Maple to research a company, take a private note or investigate a bug and prepare a pull request. Read the [design](docs/human/DESIGN.md) for how Maple separates the work from its review.
+## Our North Star
+
+> Do I trust this AI to talk to my kid?
+
+We prioritize AI safety and reliability over perceived capability.
+
+## How is it different
+
+The project separates **intelligence** from **governance**.
+
+Users define, inspect, test, and enforce their own standards for AI behavior. The [design](docs/human/DESIGN.md) explains how Maple aims to make that possible across different models, and which safeguards still need verification.
 
 ## Try an offline check
 

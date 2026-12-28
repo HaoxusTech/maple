@@ -2,6 +2,12 @@
 
 [Maple](../../README.md) separates the model that performs work from the system that authorizes and records it. This document describes the target design. The development reviewer allows every request and performs no governance assessment.
 
+## Original vision
+
+> Maple aims to be an open-source, model-agnostic runtime for AI agents where governance, safety, permissions, and review are configurable, auditable, and enforced outside the model.
+
+The original proposal also described a fully copyleft, auditable harness. The public core currently uses the [Maple Community License](https://github.com/HaoxusTech/maple/blob/main/LICENSE.md). Its paid-offering restriction makes this a source-available release. The public first-party plugins use Apache 2.0.
+
 ## Our North Star
 
 > Do I trust this AI to talk to my kid?
@@ -22,11 +28,17 @@ Restart recovery, concurrent users and delivery after failures need verification
 
 ## Intelligence and governance
 
-Organizations choose their own permissions, review requirements and standards. The design lets them ask three questions independently of the agent performing the task.
+The project separates **intelligence** from **governance**. The design goal is to let users choose the standards and the reviewers.
 
-- **Security** — Did the agent exceed the person's permissions or expose data?
-- **Factual integrity** — Which claims have evidence, and what remains uncertain?
-- **Value alignment** — Did the action follow the standards selected for this deployment?
+You can use open-weight models, locally hosted models, or commercial providers. The governance layer can be independently configured and even adversarial.
+
+Every important action can be reviewed for:
+
+- **Security** — did the agent exceed its permissions or do something dangerous?
+- **Factual integrity** — did it guess, hallucinate, or make unsupported claims?
+- **Value alignment** — did it behave according to the standards chosen by the user, organization, or jurisdiction?
+
+Configurable reviews can use the agent’s model, another model, or multiple reviewers.
 
 The runtime separates three responsibilities.
 
@@ -50,7 +62,17 @@ Native sessions own their conversation history. Maple associates each request, w
 
 The intended end-of-session review records material decisions, reasons, evidence and unresolved questions. It runs even when automatic learning is off. A retrospective cannot replace the audit record.
 
-People can save information explicitly. With learning off, there are no automatic learning updates. In suggestion mode a person reviews proposed changes. Governed automatic learning still follows the applicable approval requirements. Reusable skills can be proposed for human review. Learned material cannot authorize actions or replace approved policy.
+## Memory and optional learning
+
+The following describes the intended controls.
+
+You can explicitly save information and manage tasks with learning turned off. When enabled, learning proposes new memories and reusable skills from permitted interactions and verified outcomes.
+
+- **Off** — no automatic learning.
+- **Suggest** — proposed updates need your approval and required reviews.
+- **Governed automatic learning** — updates activate only after policy checks and required reviews, with human approval wherever policy requires it.
+
+You can inspect, correct, forget, or roll back eligible memories and skills. Every use of a learned skill remains subject to current governance.
 
 ## Delivery order
 
