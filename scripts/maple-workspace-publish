@@ -1,0 +1,6 @@
+#!/bin/sh
+unset PYTHONHOME PYTHONUSERBASE
+PYTHONPATH=/opt/maple
+PATH=/usr/bin:/bin
+export PYTHONPATH PATH
+exec /opt/maple-venv/bin/python3 -P -s /opt/maple/scripts/workspace_main_publish.py "$@"

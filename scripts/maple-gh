@@ -1,0 +1,6 @@
+#!/bin/sh
+# The real gh binary executes in InkBox's isolated, credential-free executor.
+unset PYTHONHOME PYTHONUSERBASE
+PYTHONPATH=/opt/maple
+export PYTHONPATH
+exec /opt/maple-venv/bin/python3 -P -s /opt/maple/scripts/gh_cli.py "$@"

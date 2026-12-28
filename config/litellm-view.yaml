@@ -1,0 +1,8 @@
+# Add to the existing InkBox LiteLLM model_list. Use the same trusted
+# loopback provider and credential as the deployment's normal worker.
+model_list:
+  - model_name: gpt-6.1-terra
+    litellm_params:
+      model: openai/gpt-6.1-terra
+      api_base: os.environ/MAPLE_PLAN_API_BASE
+      api_key: os.environ/MAPLE_PLAN_KEY

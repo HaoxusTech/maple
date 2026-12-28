@@ -1,0 +1,9 @@
+scripts/maple-* text eol=lf
+scripts/apt.py text eol=lf
+scripts/local_git_propose.py text eol=lf
+patches/*.patch text eol=lf
+patches/codex-unified-output-bootstrap.patch whitespace=-blank-at-eol
+maple/terminal_web/xterm.* -text
+maple/terminal_web/LICENSE.xterm -text
+maple/terminal_web/addon-fit.js -text
+maple/terminal_web/LICENSE.fit -text

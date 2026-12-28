@@ -1,0 +1,50 @@
+"""Small publication receipts. The chart itself stays in the original action result."""
+
+import json
+import secrets
+
+
+async def latest(receipts, scope):
+    """Recover the DM board but bind each message to its own original thread."""
+    async with receipts._operation(cancel_safe=True) as db:
+        row = await db.fetchrow("""
+            WITH recent AS (
+              SELECT sequence, thread, source, key, payload
+              FROM maple_slack_receipts.actions
+              WHERE (team,person,principal,channel)=($1,$2,$3,$4)
+                AND kind='view_published'
+              ORDER BY key::numeric DESC LIMIT 32
+            )
+            SELECT p.payload->>'board' AS board, r.payload->'report' AS report,
+                   ARRAY(SELECT ARRAY[key,thread] FROM recent
+                         WHERE payload->>'board'=p.payload->>'board'
+                         ORDER BY key::numeric) AS messages
+            FROM (SELECT * FROM recent ORDER BY key::numeric DESC LIMIT 1) p
+            JOIN maple_slack_receipts.actions r
+              ON (r.team,r.person,r.principal,r.channel)=($1,$2,$3,$4)
+             AND r.thread=p.thread AND r.source=p.source
+             AND r.kind='result' AND r.key=p.payload->>'render'
+            WHERE NOT EXISTS (
+              SELECT 1 FROM maple_slack_receipts.actions v
+              WHERE (v.team,v.person,v.principal,v.channel)=($1,$2,$3,$4)
+                AND v.kind='view_revoked' AND v.sequence > r.sequence
+                AND (v.key='' OR v.key=p.payload->>'board')
+            )
+            """, *scope[:-1])
+    if row and row["report"]:
+        return row["board"], json.loads(row["report"]), row["messages"]
+
+
+async def revoke(receipts, team, *, principal=None, key=None):
+    """Match persisted publications even after all live sessions are gone."""
+    if not (bool(principal) ^ bool(key)):
+        raise ValueError("Specify either a board or its owner")
+    async with receipts._operation() as db:
+        await db.execute("""
+            INSERT INTO maple_slack_receipts.actions
+                (team,person,principal,channel,thread,source,kind,key,payload)
+            SELECT DISTINCT team,person,principal,channel,thread,$3,'view_revoked',COALESCE($4::text,''),'{}'::jsonb
+            FROM maple_slack_receipts.actions
+            WHERE team=$1 AND ($2::text IS NULL OR principal=$2) AND kind='view_published'
+              AND ($4::text IS NULL OR payload->>'board'=$4)
+            """, team, principal, secrets.token_hex(16), key)

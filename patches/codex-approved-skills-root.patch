@@ -1,0 +1,19 @@
+diff --git a/codex-rs/ext/skills/src/host_roots.rs b/codex-rs/ext/skills/src/host_roots.rs
+index ac2bf3e..1713ae1 100644
+--- a/codex-rs/ext/skills/src/host_roots.rs
++++ b/codex-rs/ext/skills/src/host_roots.rs
+@@ -53,6 +53,14 @@ async fn resolve_skill_roots_with_home_dir(
+     plugin_skill_roots: Vec<PluginSkillRoot>,
+     extra_skill_roots: Vec<AbsolutePathBuf>,
+ ) -> Vec<HostSkillRoot> {
++    // A deployment may restrict native discovery to one protected skill root.
++    // The launcher must protect its content; an invalid path selects no skills.
++    if let Some(root) = std::env::var_os("MAPLE_APPROVED_SKILLS_ROOT") {
++        return AbsolutePathBuf::from_absolute_path_checked(std::path::PathBuf::from(root))
++            .ok()
++            .map(|path| vec![local_root(path, SkillScope::User)])
++            .unwrap_or_default();
++    }
+     let mut roots =
+         roots_from_layer_stack(config_layer_stack, home_dir, repository_file_system.clone());
+     roots.extend(

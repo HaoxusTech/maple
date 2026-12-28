@@ -1,0 +1,20 @@
+{
+  "UJ-V-A.01": {"subject": "allocation"},
+  "UJ-V-A.02": {"subject": "moves"},
+  "UJ-V-A.03": {"subject": "sector"},
+  "UJ-V-A.04": {"subject": "currency"},
+  "UJ-V-A.05": {"subject": "comparisons", "instrument": "XNYS:DEMO"},
+  "UJ-V-A.06": {"subject": "scenario", "instrument": "XNYS:DEMO", "percent": -10},
+  "UJ-V-A.07": {"subject": "scenario", "instrument": "XNYS:DEMO", "percent": -5},
+  "UJ-V-A.08": {"subject": "freshness"},
+  "UJ-V-A.09": {"subject": "freshness"},
+  "UJ-V-A.11": {"subject": "moves", "instrument": "XNYS:DEMO"},
+  "UJ-V-A.12": {"subject": "moves", "instrument": "XNYS:DEMO"},
+  "UJ-V-A.13": {"subject": "sector"},
+  "UJ-V-A.14": {"subject": "sector"},
+  "UJ-V-A.15": {"subject": "intraday"},
+  "UJ-V-A.16": {"subject": "comparisons", "instrument": "XNYS:DEMO"},
+  "UJ-V-A.17": null,
+  "UJ-V-A.18": {"subject": "allocation"},
+  "UJ-V-A.20": {"subject": "sector"}
+}

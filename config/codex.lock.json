@@ -1,0 +1,42 @@
+{
+  "version": "0.163.0",
+  "source_revision": "83086188ae0614bd882818ff1aa23f3194962012",
+  "platforms": {
+    "Linux-aarch64": {
+      "release_url": "https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "9d8ecf2d19d3e184877983902d6c85de48b3888dcb72c382a8a0c975845927fb"
+    },
+    "Linux-x86_64": {
+      "release_url": "https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182"
+    }
+  },
+  "fixture_runtime": {
+    "platform": "Linux-x86_64",
+    "toolchain": "1.95.0",
+    "target": "x86_64-unknown-linux-gnu",
+    "profile": "dev-small",
+    "patches": [
+      {
+        "path": "patches/codex-unified-output-bootstrap.patch",
+        "sha256": "089f02adc47b9a61286524642e89871ef37698d982a6e9315d8e6ec361000688",
+        "unidiff_zero": false
+      }
+    ]
+  },
+  "native_control": {
+    "protocol": "maple-native-control/1",
+    "platform": "Linux-x86_64",
+    "patch": "patches/codex-native-control.patch",
+    "patch_sha256": "b278cfef18be10bf3aa1153b847502e9d4ee55cbf0a9ae8f4f3bf9500c31fba4",
+    "lock_original_sha256": "17cdd862471774ba7aef836aaf0a0a3ed76bd23e503b1fc7278c89d1f2719d03",
+    "lock_normalized_sha256": "cae541406f7ec43a418e126be2bcd5de00b243e7bbf6382570028727d99c1069",
+    "toolchain": "1.95.0",
+    "target": "x86_64-unknown-linux-gnu",
+    "profile": "dev-small"
+  },
+  "approved_skills": {
+    "patch": "patches/codex-approved-skills-root.patch",
+    "patch_sha256": "5207d2ca0c1695b9737fd2b3a0fb5a369e4b2bcfa594b70201cb13fc3bad1443"
+  }
+}
