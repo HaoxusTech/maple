@@ -124,7 +124,7 @@ class Records:
                     contract = dict(self.actions())[name].parameters
                     if subject == "canvas":
                         contract["properties"].update(
-                            summary=dict(TEXT, minLength=1, maxLength=160),
+                            title=TEXT, source=TEXT, summary=TEXT,
                             program=dict(TEXT, minLength=1, maxLength=12000),
                             data={"type": "object"},
                         )

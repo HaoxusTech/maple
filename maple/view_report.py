@@ -38,7 +38,7 @@ def valid_report(data):
     if isinstance(data, dict) and data.get("type") == "canvas":
         return (data.keys() - {"data"} == {"type", "title", "source", "summary", "program"}
                 and isinstance(data.get("data", {}), dict)
-                and all(label(data[k]) for k in ("title", "source", "summary"))
+                and all(isinstance(data[k], str) and data[k].strip() for k in ("title", "source", "summary"))
                 and isinstance(data["program"], str) and 0 < len(data["program"]) <= 12000
                 and len(json.dumps(data)) <= 32768)
     required = {"title", "source", "unit", "type", "rows"}

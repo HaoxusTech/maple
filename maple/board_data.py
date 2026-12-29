@@ -22,11 +22,6 @@ def _path(key):
 def prepare(chart):
     if not isinstance(chart, dict) or chart.get("subject") not in ("custom", "canvas") or "prepared" in chart:
         raise ValueError("Supply one custom or canvas view_render request")
-    if chart["subject"] == "canvas":
-        for field in ("title", "summary", "source"):
-            value = chart.get(field)
-            if not isinstance(value, str) or not value.isprintable() or not 1 <= len(value) <= 160:
-                raise ValueError(f"Use 1–160 printable characters for {field} and prepare again.")
     raw = json.dumps(chart, separators=(",", ":"), allow_nan=False).encode()
     if len(raw) > LIMIT:
         raise ValueError("Chart exceeds 32 KiB")

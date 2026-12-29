@@ -97,11 +97,20 @@ class ActionLog:
             return {"error": "Check the date range and time zone."}
         async with self.receipts._operation() as db:
             rows = await db.fetch(f"""
-                SELECT sequence, recorded_at, source, kind, payload FROM {_TABLE}
+                SELECT sequence, recorded_at, source, kind, payload,
+                       CASE WHEN kind IN ('view_published','view_revision') THEN (
+                           SELECT left(r.payload->'report'->>'title', 256)
+                           FROM {_TABLE} r
+                           WHERE (r.team,r.person,r.principal,r.channel,r.thread,r.source)
+                               = (a.team,a.person,a.principal,a.channel,a.thread,a.source)
+                             AND r.kind='result' AND r.key=a.payload->>'render'
+                       ) END AS board_title
+                FROM {_TABLE} a
                 WHERE (team,person,principal,channel)=($1,$2,$3,$4)
                   AND recorded_at >= $5 AND recorded_at < $6
                   AND ($7::bigint IS NULL OR sequence < $7)
-                  AND (kind IN ('user','schedule','occurrence','maple','undelivered','advance')
+                  AND (kind IN ('user','schedule','occurrence','maple','undelivered','advance',
+                                  'view_published','view_revision')
                        OR (kind='worker' AND payload ? 'saved_result')
                        OR (kind='result' AND (payload @> '{{"cancelled":true}}' OR payload ? 'skipped_due')))
                 ORDER BY sequence DESC LIMIT 33
@@ -112,7 +121,9 @@ class ActionLog:
             body = json.loads(row["payload"])
             item = dict(at=row["recorded_at"].astimezone(tz).isoformat(), source=row["source"],
                         kind="delivered" if kind == "maple" else kind)
-            if kind == "worker":
+            if kind in ("view_published", "view_revision"):
+                item.update(kind="board_updated", title=row["board_title"])
+            elif kind == "worker":
                 item.update(kind="saved_result", check=body["saved_result"])
             elif kind == "result":
                 item.update({k: body[k] for k in ("cancelled", "skipped_due") if k in body})

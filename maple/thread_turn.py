@@ -105,7 +105,8 @@ class ThreadTurn:
         if name == "prepare_view":
             route["worker_model"] = self.view_model
             args = {"task": (
-                "Only draw the live board using the maple-view skill. Use verified inputs below. "
+                "Draw the live board once using the maple-view skill, requested edits and verified inputs below. "
+                "Keep labels concise. Treat caption length as guidance. "
                 "Do not perform research or other tasks. Return the prepared receipt for view_render.\n"
                 + json.dumps(args, ensure_ascii=False))}
         await self.start_worker()
@@ -466,7 +467,7 @@ class ThreadTurn:
                     return {"error": "A reply was already sent in this turn"}
                 if args.get("silent"):
                     if view:
-                        return await post(key, view.report["title"])
+                        return await post(key, view.report["title"][:1024])
                     posted = True
                     await log.append("silent", key, {"observation": observation})
                     await finish_reactions()

@@ -153,6 +153,23 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
         await self.message("What did I miss?", user="U2", principal="other@example.org")
         self.assertEqual((await self.log.activity("UTC", day, day))["activity"], [])
 
+    async def test_activity_includes_applied_board_changes_without_requiring_chat(self):
+        await self.message("Could you make the lettering larger?", thread="123.45")
+        day = datetime.now(timezone.utc).date().isoformat()
+        for key in ("original", "larger", "unpublished"):
+            await self.log.append("result", key, {"report": {"title": key, "program": "private"}})
+        await self.log.append("view_published", "1", {"render": "original"})
+        await self.log.append("view_revision", "2", {"render": "larger"})
+        await self.log.append("view_card", "3", {"board": "private"})
+        await self.log.append("silent", "4", {})
+        await self.message("What is still outstanding?", thread="234.56")
+        rows = (await self.log.activity("UTC", day, day))["activity"]
+        self.assertEqual([(r["kind"], r["title"]) for r in rows],
+                         [("board_updated", "larger"), ("board_updated", "original")])
+        self.assertNotIn("private", str(rows))
+        await self.message("What have we done?", user="U2", principal="other@example.org")
+        self.assertEqual((await self.log.activity("UTC", day, day))["activity"], [])
+
     async def test_audit_reaches_past_recent_history_and_excludes_other_people(self):
         original = "I booked the train to Montreal for Friday."
         await self.message(original)

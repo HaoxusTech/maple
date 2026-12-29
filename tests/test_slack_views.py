@@ -295,11 +295,12 @@ class SlackViewTest(IsolatedAsyncioTestCase):
             self.assertEqual(pane_feedback(result)["text"], visual["summary"])
             wrong = await records.invoke("view_render", dict(receipt, subject="custom"))
             self.assertIn("error", wrong)
-            for field in ("title", "summary", "source"):
-                with self.assertRaisesRegex(ValueError, field):
-                    board_data.prepare(dict(visual, **{field: "B" * 165}))
-            ready = board_data.prepare(dict(visual, summary="B" * 160))
-            self.assertIn("report", await records.invoke("view_render", ready))
+            long = dict(visual, title="A"*180, summary="B"*165, source="C"*170)
+            updated = await records.invoke("view_render", board_data.prepare(long))
+            for field in ("title", "summary", "source", "program"):
+                self.assertEqual(updated["report"][field], long[field])
+            invalid = board_data.prepare(dict(visual, summary=123))
+            self.assertIn("error", await records.invoke("view_render", invalid))
 
     async def test_aligned_history_through_plugin_and_open_board(self):
         root = Path(__file__).resolve().parents[1]
