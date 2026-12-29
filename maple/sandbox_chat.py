@@ -23,9 +23,10 @@ def main():
     args = parser.parse_args()
     snapshot = os.environ.get("MAPLE_SKILL_SNAPSHOT")
     root = Path("/approved-skills")
-    enabled, roles = verified_chat_profile(root, *json.loads(snapshot)) if snapshot else ({}, ())
+    enabled, roles, metadata = verified_chat_profile(
+        root, *json.loads(snapshot), include_metadata=True) if snapshot else ({}, (), [])
     catalog = Path(__file__).resolve().parents[1] / "config" / "plugin-manifest.json"
-    plugins = plugin_inventory(load_plugin_manifest(catalog), set(enabled), enabled)
+    plugins = plugin_inventory(load_plugin_manifest(catalog) + metadata, set(enabled), enabled)
     model = Responses(ModelRelayClient("/relay/model.sock", peer_uid=args.uid), args.model, args.effort, roles=roles)
     asyncio.run(serve("/worker/composer.sock", args.uid, args.gid, model, plugins,
                       Records(catalog, root, enabled)))

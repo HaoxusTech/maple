@@ -17,6 +17,7 @@ import stat
 
 from .governance_requirements_evidence import ACCOUNT_REVIEW, ApprovedRequirements
 from .governance_requirements_snapshot import capture, materialize_combined_files
+from .plugin_manifest import load_plugin_manifest, package_metadata
 
 
 MANIFEST='.maple-approved-skills.json'
@@ -48,7 +49,7 @@ def _module_files(files, name):
             if entry.path.startswith(package+'skills/')]
 
 
-def prepare(repository, approval, parent, *, modules=None):
+def prepare(repository, approval, parent, *, modules=None, independent=()):
     """Materialize already authenticated approval bytes outside the Sandbox.
 
     The caller must obtain ``approval`` from the existing review verifier,
@@ -60,6 +61,10 @@ def prepare(repository, approval, parent, *, modules=None):
     """
     if not isinstance(approval,ApprovedRequirements) or approval.review_provenance!=ACCOUNT_REVIEW:
         raise ValueError('A human-reviewed skill revision is required')
+    if independent:
+        reserved = load_plugin_manifest(Path(__file__).resolve().parents[1] / "config/plugin-manifest.json")
+        if not set(independent) <= set(modules or {}) or set(independent) & {item["id"] for item in reserved}:
+            raise ValueError("Independent plugins require distinct IDs outside the deployment catalog")
     snapshot=capture(repository,approval)
     if (any(entry.path==MANIFEST for entry in snapshot.files)
             or not any(entry.path.startswith('skills/') and entry.path.endswith('/SKILL.md')
@@ -84,6 +89,11 @@ def prepare(repository, approval, parent, *, modules=None):
         files.extend(skills)
         selected[name]={'approval':asdict(accepted),'git_snapshot_sha256':module.manifest_sha256,
                         'skills':[entry.path for entry in skills if entry.path.endswith('/SKILL.md')]}
+        if name in independent:
+            catalog = next((entry.content for entry in module.files if entry.path == "manifest.json"), None)
+            if catalog is None or not any(entry.path.startswith("modules/") for entry in module.files):
+                raise ValueError("Independent plugins require a catalog and a named package")
+            selected[name]["metadata"] = package_metadata(catalog, name)
         role_path = f"modules/{name}/SOUL.md" if any(
             entry.path.startswith("modules/") for entry in module.files) else "SOUL.md"
         role = next((entry.content for entry in module.files if entry.path == role_path), None)
@@ -120,14 +130,16 @@ def prepare(repository, approval, parent, *, modules=None):
         raise
 
 
-async def prepare_current(reader, repository, revision, parent, audit, *, modules=None):
+async def prepare_current(reader, repository, revision, parent, audit, *, modules=None, independent=()):
     """Prepare a selected workspace pin through the existing GitHub verifier.
 
     Run only in the trusted operator/InkBox boundary. The reader's configured
     source authenticates GitHub and records complete review observations. The
     caller selects ``revision`` from its independently authenticated workspace
     gitlink. Optional enabled modules map IDs to (reader, repository, revision)
-    with the same trusted inputs. No pin comes from a writable checkout.
+    with the same trusted inputs. List third-party IDs in ``independent`` to
+    require named packages and keep host-reserved IDs unavailable to them.
+    No pin comes from a writable checkout.
     """
     from .governance_requirements_reader import GitHubRequirementsReader
 
@@ -150,7 +162,8 @@ async def prepare_current(reader, repository, revision, parent, audit, *, module
         'repository_id':approval.repository_id,'pull_number':approval.pull_number,
         'modules':module_pins},separators=(',',':')).encode())
     try:
-        result=await asyncio.to_thread(prepare,repository,approval,parent,modules=accepted_modules)
+        result=await asyncio.to_thread(prepare,repository,approval,parent,modules=accepted_modules,
+                                       independent=frozenset(independent))
         await audit.record('approved_skills_prepared',json.dumps({
             'revision':result.revision,'manifest_sha256':result.manifest_sha256,
             'directory':str(result.directory),'modules':module_pins},separators=(',',':')).encode())
@@ -285,11 +298,22 @@ def verified_module_selection(directory, manifest_sha256, owner_uid):
     return sorted(_verified_modules(directory, manifest_sha256, owner_uid))
 
 
-def verified_chat_profile(directory, manifest_sha256, owner_uid):
+def verified_profile_catalog(directory, manifest_sha256, owner_uid):
+    """Return only the pin and public description for each selected package."""
+    modules = _verified_modules(directory, manifest_sha256, owner_uid)
+    return {name: {"repository": entry["approval"]["repository_id"],
+                   "revision": entry["approval"]["revision"], "metadata": entry.get("metadata")}
+            for name, entry in modules.items()}
+
+
+def verified_chat_profile(directory, manifest_sha256, owner_uid, *, include_metadata=False):
     """Load each enabled package role once from the authenticated manifest."""
     modules = _verified_modules(directory, manifest_sha256, owner_uid)
     roles = tuple(modules[name]["soul"] for name in sorted(modules) if modules[name].get("soul"))
-    return {name: tuple(module["skills"]) for name, module in modules.items()}, roles
+    profile = {name: tuple(module["skills"]) for name, module in modules.items()}, roles
+    if include_metadata:
+        return (*profile, [entry["metadata"] for entry in modules.values() if "metadata" in entry])
+    return profile
 
 
 def _verified_modules(directory, manifest_sha256, owner_uid):

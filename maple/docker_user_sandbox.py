@@ -347,7 +347,13 @@ class DockerUserSandbox:
             if added in selections:
                 raise ValueError("Ambiguous plugin selection")
             selections[added] = snapshot[1]
-        return Profiles(base, selections)
+        catalog = {}
+        for snapshot in (self.approved_skills, *snapshots):
+            for name, entry in self._chat_modules.get(snapshot, {}).items():
+                if catalog.setdefault(name, entry) != entry:
+                    raise ValueError("A plugin must have the same approved pin across profiles")
+        return Profiles(base, selections, tuple(entry["metadata"] for entry in catalog.values()
+                                                if entry["metadata"] is not None))
 
     async def initial_chat_modules(self, principal, *, use_default=False, snapshot=None):
         """Verify the mounted profile without starting a native worker."""
@@ -367,20 +373,29 @@ class DockerUserSandbox:
                         '--security-opt','no-new-privileges','--user',f'{self.uid}:{self.gid}',
                         '--mount',f'type=volume,source={volume},target=/approved-skills,readonly,volume-nocopy',
                         '--entrypoint','python3',self.image,'-c',
-                        'import json,sys; from maple.approved_skills import verified_module_selection; '
-                        'print(json.dumps(verified_module_selection(sys.argv[1],sys.argv[2],int(sys.argv[3]))))',
+                        'import json,sys; from maple.approved_skills import verified_profile_catalog; '
+                        'print(json.dumps(verified_profile_catalog(sys.argv[1],sys.argv[2],int(sys.argv[3]))))',
                         '/approved-skills',digest,str(uid))
                     modules=json.loads(raw)
-                    if (not isinstance(modules,list) or any(not isinstance(name,str) or
-                            re.fullmatch(r'[a-z][a-z0-9-]{0,63}',name) is None for name in modules)):
+                    from .plugin_manifest import valid_package_metadata, valid_plugin_id
+                    if not isinstance(modules,dict):
                         raise ValueError('Verified module selection is invalid')
+                    for name, entry in modules.items():
+                        if (not valid_plugin_id(name) or not isinstance(entry,dict)
+                                or set(entry) != {"repository","revision","metadata"}
+                                or type(entry["repository"]) is not int or entry["repository"] <= 0
+                                or not isinstance(entry["revision"],str) or not _REVISION.fullmatch(entry["revision"])):
+                            raise ValueError('Verified module pin is invalid')
+                        item = entry["metadata"]
+                        if item is not None and (not valid_package_metadata(item) or item["id"] != name):
+                            raise ValueError('Verified module metadata is invalid')
                 except (OSError,TimeoutError,RuntimeError,ValueError) as error:
                     await self._record('chat_profile_unavailable',principal=principal,
                                        manifest_sha256=digest,error=type(error).__name__)
                     return None
-                self._chat_modules[snapshot]=tuple(modules)
+                self._chat_modules[snapshot]=modules
                 await self._record('chat_profile_verified',principal=principal,
-                                   manifest_sha256=digest,modules=modules)
+                                   manifest_sha256=digest,modules=sorted(modules))
             return list(self._chat_modules[snapshot])
 
     async def _docker(self, *arguments, timeout=30):

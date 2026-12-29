@@ -147,6 +147,30 @@ class DockerUserSandboxTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(profiles.optional if profiles else None, {expected} if expected else None)
         self.assertIsNone(await self.host.optional_plugin('bob@example.org',['maple-syrup']))
 
+    async def test_verified_catalog_is_scoped_and_rejects_multiple_pins(self):
+        from unittest.mock import AsyncMock
+
+        alice = "alice@example.org"
+        self.host.approved_skills = ("base", "a"*64, 0)
+        self.host.approved_skill_profiles[alice] = ("one", "b"*64, 0)
+        self.host.alternatives[alice] = (("both", "c"*64, 0),)
+        self.host._check_profile_volume = AsyncMock()
+        description = dict(id="studio", name="Studio", description="Hours", add_on="Studio")
+        package = dict(repository=1, revision="d"*40, metadata=description)
+        other = dict(repository=2, revision="e"*40, metadata=None)
+        for difference in ({}, {"repository":3}, {"revision":"f"*40}):
+            self.host._chat_modules.clear()
+            self.host._docker = AsyncMock(side_effect=[
+                "{}", json.dumps({"studio":package}),
+                json.dumps({"studio":dict(package, **difference), "other":other})])
+            if difference:
+                with self.assertRaisesRegex(ValueError, "same approved pin"):
+                    await self.host.optional_plugin(alice, ["studio", "other"])
+            else:
+                selected = await self.host.optional_plugin(alice, ["studio", "other"])
+                self.assertEqual(selected.metadata, (description,))
+                self.assertIsNone(await self.host.optional_plugin("bob@example.org", ["studio"]))
+
     async def test_account_profile_choices_mount_only_the_selected_snapshot(self):
         from unittest.mock import AsyncMock, patch
         alice = "alice@example.org"

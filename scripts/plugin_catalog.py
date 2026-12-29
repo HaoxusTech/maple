@@ -2,12 +2,32 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def inspect_plugin(repository, revision):
+    """Inspect a local pin without approving, installing or executing it."""
+    from maple.extension_export import export_extension
+    from maple.plugin_manifest import load_plugin_manifest
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        export_extension(Path(repository).absolute(), revision, root)
+        entries = load_plugin_manifest(root / "manifest.json")
+        if not entries:
+            raise ValueError("Plugin catalog is empty")
+        for item in entries:
+            module = root / "modules" / item["id"]
+            descriptor = json.loads((module / ".codex-plugin/plugin.json").read_bytes())
+            if not isinstance(descriptor, dict) or descriptor.get("name") != item["id"]:
+                raise ValueError("Plugin descriptor does not match its catalog ID")
+            if not any(p.is_file() for p in (module / "skills").glob("*/SKILL.md")):
+                raise ValueError("Plugin has no packaged skills")
+        return entries
 
 
 def catalog():
@@ -45,8 +65,20 @@ def catalog():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true')
+    mode.add_argument('--inspect', type=Path, metavar='REPOSITORY',
+                      help='Inspect a local plugin checkout without changing the deployment')
+    parser.add_argument('--revision', help='Exact plugin commit for --inspect')
     args = parser.parse_args()
+    if (args.inspect is None) != (args.revision is None):
+        parser.error('--inspect and --revision must be provided together')
+    if args.inspect:
+        try:
+            print(json.dumps(inspect_plugin(args.inspect, args.revision), indent=2))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     modules = catalog()
     metadata = [module for _, module in modules.values()]
     path = ROOT / "config" / "plugin-manifest.json"
