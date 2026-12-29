@@ -923,7 +923,10 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
 
     async def test_chart_from_turn_to_reviewed_card(self):
         root = Path(__file__).resolve().parents[1]
-        with (root / "docs/agent/UJ-A-F_VIEW.csv").open(encoding="utf-8-sig", newline="") as plan:
+        cases = root / "docs/agent/UJ-A-F_VIEW.csv"
+        if not cases.exists():
+            cases = Path(__file__).with_name("view_chart_prompts.csv")
+        with cases.open(encoding="utf-8-sig", newline="") as plan:
             prompts = {row["Case"]: row["User message"] for row in csv.DictReader(plan)}
         await self.message(prompts["V.A.chart"], principal=OWNER)
         tuesday = 22
