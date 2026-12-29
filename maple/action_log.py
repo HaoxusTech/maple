@@ -99,12 +99,13 @@ class ActionLog:
             rows = await db.fetch(f"""
                 SELECT sequence, recorded_at, source, kind, payload,
                        CASE WHEN kind IN ('view_published','view_revision') THEN (
-                           SELECT left(r.payload->'report'->>'title', 256)
+                           SELECT jsonb_build_object('title', r.payload->'report'->>'title',
+                                                     'summary', r.payload->'report'->>'summary')
                            FROM {_TABLE} r
                            WHERE (r.team,r.person,r.principal,r.channel,r.thread,r.source)
                                = (a.team,a.person,a.principal,a.channel,a.thread,a.source)
                              AND r.kind='result' AND r.key=a.payload->>'render'
-                       ) END AS board_title
+                       ) END AS board_description
                 FROM {_TABLE} a
                 WHERE (team,person,principal,channel)=($1,$2,$3,$4)
                   AND recorded_at >= $5 AND recorded_at < $6
@@ -122,7 +123,9 @@ class ActionLog:
             item = dict(at=row["recorded_at"].astimezone(tz).isoformat(), source=row["source"],
                         kind="delivered" if kind == "maple" else kind)
             if kind in ("view_published", "view_revision"):
-                item.update(kind="board_updated", title=row["board_title"])
+                item["kind"] = "board_updated"
+                if row["board_description"]:
+                    item.update(json.loads(row["board_description"]))
             elif kind == "worker":
                 item.update(kind="saved_result", check=body["saved_result"])
             elif kind == "result":

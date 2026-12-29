@@ -157,7 +157,10 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
         await self.message("Could you make the lettering larger?", thread="123.45")
         day = datetime.now(timezone.utc).date().isoformat()
         for key in ("original", "larger", "unpublished"):
-            await self.log.append("result", key, {"report": {"title": key, "program": "private"}})
+            report = {"title": key, "program": "private", "data": "private"}
+            if key != "original":
+                report["summary"] = f"Applied {key}"
+            await self.log.append("result", key, {"report": report})
         await self.log.append("view_published", "1", {"render": "original"})
         await self.log.append("view_revision", "2", {"render": "larger"})
         await self.log.append("view_card", "3", {"board": "private"})
@@ -166,7 +169,10 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
         rows = (await self.log.activity("UTC", day, day))["activity"]
         self.assertEqual([(r["kind"], r["title"]) for r in rows],
                          [("board_updated", "larger"), ("board_updated", "original")])
+        self.assertEqual(rows[0]["summary"], "Applied larger")
+        self.assertIsNone(rows[1]["summary"])
         self.assertNotIn("private", str(rows))
+        self.assertNotIn("unpublished", str(rows))
         await self.message("What have we done?", user="U2", principal="other@example.org")
         self.assertEqual((await self.log.activity("UTC", day, day))["activity"], [])
 
