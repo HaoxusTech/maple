@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import test_calendar as cal
 from test_maple_actions import call
-from maple import board_data
+from maple import board_data, view_history
 from maple.record_actions import Records
 from maple.turn_socket import serve
 from types import SimpleNamespace
@@ -883,11 +883,18 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
             if report == FIRST:
                 f.ts, f.card = ts, card.entity
         self.assertEqual(f.card["external_ref"], card.entity["external_ref"])
+        scope = (*self.log.scope[:-1], "123.45")
+        async def description(scope):
+            return await view_history.latest(self.store, scope, description_only=True)
+        self.assertEqual(await description(scope), {"title": NEXT["title"], "summary": None})
+        self.assertIsNone(await description((scope[0], "U2", *scope[2:])))
+        self.assertIsNone(await description((*scope[:3], "D2", scope[4])))
         await f.panes.close(None)
         self.assertFalse(await new.panes.present(f.click(thread_ts="124.45")))
         self.assertTrue(await new.panes.present(f.click()))
         self.assertEqual(new.panes.live[card.key].snapshot.report, NEXT)
         await new.panes.revoke_owner(OWNER)
+        self.assertIsNone(await description(scope))
         self.assertFalse(await new.panes.present(f.click()))
 
     async def test_revoke_evicted_board_by_key_before_restart(self):

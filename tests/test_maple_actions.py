@@ -480,7 +480,8 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as home:
             catalog = Path(home) / "catalog.json"
             catalog.write_text("[]")
-            event = dict(source="event:original",text="Tell me each week.",history=[
+            event = dict(source="event:original",text="Tell me each week.",
+                         current_board={"title": "Attendance", "summary": "May had 12 attendees."}, history=[
                 {"user":{"text":"Tell me each week."}},
                 {"action":{"name":"delegate"}},
                 {"maple":{"text":"I’ll check every week."}},
@@ -491,6 +492,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(inputs),2)
                 context = json.loads(inputs[0]["content"])
                 self.assertNotIn("worker",context)
+                self.assertEqual(context["current_private_board"], event["current_board"])
                 self.assertEqual(context["visible_thread"], [dict(event["history"][i], order=i) for i in (0,2,4)])
                 self.assertEqual(context["activity"], [dict(event["history"][i], order=i) for i in (1,3)])
                 self.assertEqual(json.loads(inputs[-1]["content"]),dict(

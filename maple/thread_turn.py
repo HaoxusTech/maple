@@ -7,6 +7,7 @@ from pathlib import Path
 import uuid
 import json
 
+from . import view_history
 from .action_log import ActionLog
 from .slack_attachments import files, originals, worker_files
 from .plugin_choices import manage
@@ -532,6 +533,8 @@ class ThreadTurn:
             event["web"] = True
         if panes:
             event["view_pane"] = True
+            if self.view_model and not occurrence and not self.plugin_changed:
+                event["current_board"] = await view_history.latest(self.receipts, log.scope, description_only=True)
         if occurrence:
             event["scheduled_work"] = log.occurrence
             if log.occurrence.get("plugin") and log.occurrence["origin"] == request.event_id:

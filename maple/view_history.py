@@ -4,7 +4,7 @@ import json
 import secrets
 
 
-async def latest(receipts, scope):
+async def latest(receipts, scope, *, description_only=False):
     """Recover the DM board but bind each message to its own original thread."""
     async with receipts._operation(cancel_safe=True) as db:
         row = await db.fetchrow("""
@@ -16,14 +16,17 @@ async def latest(receipts, scope):
             ), latest AS (
                 SELECT * FROM events WHERE kind != 'view_card' ORDER BY sequence DESC LIMIT 1
             )
-            SELECT p.payload->>'board' AS board, r.payload->'report' AS report,
+            SELECT p.payload->>'board' AS board, CASE WHEN $5 THEN
+                       jsonb_build_object('title', r.payload->'report'->>'title',
+                                          'summary', r.payload->'report'->>'summary')
+                   ELSE r.payload->'report' END AS report,
                    p.thread, p.payload->>'request_order' AS request_order,
                    p.payload->>'revision' AS revision,
-                   ARRAY(SELECT ARRAY[key,thread] FROM (
+                   CASE WHEN NOT $5 THEN ARRAY(SELECT ARRAY[key,thread] FROM (
                        SELECT key,thread,sequence FROM events
                        WHERE kind IN ('view_published','view_card') AND payload->>'board'=p.payload->>'board'
                        ORDER BY sequence DESC LIMIT 32
-                   ) cards ORDER BY sequence) AS messages
+                   ) cards ORDER BY sequence) END AS messages
             FROM latest p
             JOIN maple_slack_receipts.actions r
               ON (r.team,r.person,r.principal,r.channel)=($1,$2,$3,$4)
@@ -35,8 +38,10 @@ async def latest(receipts, scope):
                 AND v.kind='view_revoked' AND v.sequence > r.sequence
                 AND (v.key='' OR v.key=p.payload->>'board')
             )
-            """, *scope[:-1])
+            """, *scope[:-1], description_only)
     if row and row["report"]:
+        if description_only:
+            return json.loads(row["report"])
         return (row["board"], json.loads(row["report"]), row["messages"], row["thread"],
                 int(row["revision"] or len(row["messages"])), int(row["request_order"] or 0))
 

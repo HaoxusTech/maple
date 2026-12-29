@@ -179,6 +179,8 @@ async def converse(event, journal, model, *, home, plugins, records):
     # presents the original request as the current message.
     if getattr(records, "skills", None):
         context["approved_skills"] = records.skills
+    if event.get("current_board"):
+        context["current_private_board"] = event["current_board"]
     if event.get("reference_calendars"):
         context["reference_calendars"] = event["reference_calendars"]
     context["current_event"] = "message"
