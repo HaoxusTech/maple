@@ -295,7 +295,8 @@ class SlackViewTest(IsolatedAsyncioTestCase):
             self.assertEqual(pane_feedback(result)["text"], visual["summary"])
             wrong = await records.invoke("view_render", dict(receipt, subject="custom"))
             self.assertIn("error", wrong)
-            long = dict(visual, title="A"*180, summary="B"*165, source="C"*170)
+            long = dict(visual, title="A"*240, summary="B"*320, source="C"*210,
+                        program="/*" + "x"*13000 + "*/" + visual["program"])
             updated = await records.invoke("view_render", board_data.prepare(long))
             for field in ("title", "summary", "source", "program"):
                 self.assertEqual(updated["report"][field], long[field])
@@ -307,7 +308,7 @@ class SlackViewTest(IsolatedAsyncioTestCase):
         records = Records(root / "config/plugin-manifest.json",
                           root / "plugins/maple-view/modules/maple-view",
                           {"maple-view": ("skills/maple-view/SKILL.md",)})
-        args = dict(subject="custom", title="A" * 160, source="Sample closes", unit="%",
+        args = dict(subject="custom", title="A" * 240, source="Sample closes " * 20, unit="%",
                     rows=[dict(label="A", value=4), dict(label="B", value=2)],
                     history=[dict(date="2026-01-01", first=0, second=0),
                              dict(date="2026-01-02", first=-2, second=1),
@@ -617,8 +618,10 @@ class SlackViewTest(IsolatedAsyncioTestCase):
         self.assertTrue(valid_report(result["report"]))
         self.assertEqual(data["type"],"bar")
         for bad in (dict(data,rows=[["a",0],["b",0]]), dict(data,unit="%"),
-                    dict(data,rows=[["a",-1],["b",4]]),dict(data,rows=[[str(x),x] for x in range(7)])):
+                    dict(data,rows=[["a",-1],["b",4]])):
             self.assertEqual(presentation(dict(report=bad),custom)["report"]["type"],"bar")
+        many = dict(data, rows=[[str(x), x] for x in range(14)])
+        self.assertEqual(presentation(dict(report=many), custom)["report"]["type"], "donut")
         partial = dict(data,title="Known amounts only")
         self.assertEqual(presentation(dict(report=partial),dict(subject="allocation"))["report"],partial)
         full = dict(data,title="Allocation · total 1000")

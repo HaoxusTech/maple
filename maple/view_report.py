@@ -26,7 +26,7 @@ def dated(history, columns):
 
 
 def label(s):
-    return isinstance(s, str) and 0 < len(s) <= 160 and s.isprintable()
+    return isinstance(s, str) and bool(s.strip()) and s.isprintable()
 
 
 def valid_row(row):
@@ -39,7 +39,7 @@ def valid_report(data):
         return (data.keys() - {"data"} == {"type", "title", "source", "summary", "program"}
                 and isinstance(data.get("data", {}), dict)
                 and all(isinstance(data[k], str) and data[k].strip() for k in ("title", "source", "summary"))
-                and isinstance(data["program"], str) and 0 < len(data["program"]) <= 12000
+                and isinstance(data["program"], str) and bool(data["program"].strip())
                 and len(json.dumps(data)) <= 32768)
     required = {"title", "source", "unit", "type", "rows"}
     if not isinstance(data, dict) or not required <= data.keys():
@@ -70,8 +70,8 @@ def valid_report(data):
 
 
 def composition(rows, unit):
-    """Small complete amounts only. Signed changes and percentages remain bars."""
-    return (2 <= len(rows) <= 6 and unit != "%" and all(value >= 0 for _, value in rows)
+    """Complete amounts only. Signed changes and percentages remain bars."""
+    return (unit != "%" and all(value >= 0 for _, value in rows)
             and sum(value > 0 for _, value in rows) >= 2)
 
 

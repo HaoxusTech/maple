@@ -84,10 +84,10 @@ class Records:
         for name, (_, spec, reading) in self.entries.items():
             if "render" in spec:
                 subjects = spec["subjects"] if spec["provider"] in self.enabled else []
-                label = dict(TEXT, minLength=1, maxLength=64)
+                label = dict(TEXT, minLength=1)
                 fields = schema(subject={"enum": ["custom", "canvas", *subjects]},
-                                title=dict(TEXT, minLength=1, maxLength=160), unit=label,
-                                source=dict(TEXT, minLength=1, maxLength=120),
+                                title=label, unit=label,
+                                source=label,
                                 prepared=dict(TEXT, pattern="^[0-9a-f]{64}$"),
                                 history={"type": "array", "minItems": 3, "maxItems": 300,
                                          "items": schema(date=dict(TEXT, maxLength=10),
@@ -125,7 +125,7 @@ class Records:
                     if subject == "canvas":
                         contract["properties"].update(
                             title=TEXT, source=TEXT, summary=TEXT,
-                            program=dict(TEXT, minLength=1, maxLength=12000),
+                            program=dict(TEXT, minLength=1),
                             data={"type": "object"},
                         )
                     error = next(Draft202012Validator(contract).iter_errors(args), None)
@@ -149,8 +149,8 @@ class Records:
             if args.get("chart_type") == "trend":
                 if args.get("subject") != "custom" or "history" in args or not args.get("source"):
                     return {"error": "Supply dated custom rows and a source for one trend."}
-            elif "reference" in args or len(args.get("rows", [])) > 12:
-                return {"error": "Only trends support a reference or more than 12 rows."}
+            elif "reference" in args:
+                return {"error": "Only trends support a reference."}
             payload = json.dumps(args, allow_nan=False).encode()
         elif reading:
             command += ["read"]
