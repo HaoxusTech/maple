@@ -109,7 +109,14 @@ async def main():
         while command := await asyncio.to_thread(sys.stdin.readline):
             result = {}
             if command.startswith("{"):
-                await f.publish(json.loads(command)["report"])
+                value = json.loads(command)
+                if "label" in value:
+                    row = next(iter(f.panes.live.values()))
+                    finish = f.panes.drawing(row.snapshot.scope, lambda: asyncio.sleep(0, value["label"]))
+                else:
+                    await f.publish(value["report"])
+            if command.strip() == "finished":
+                finish()
             if command.strip() == "open":
                 result = dict(url=await f.grant())
             if command.strip() in ("allocation", "withdrawal"):

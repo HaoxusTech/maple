@@ -19,7 +19,7 @@ from .mediation import EffectNotApplied, EffectUncertain, ReviewUnavailable
 from .slack_file_reply import file_preview
 from .slack_presentation import limit_response, needs_file, safe_preview
 from .slack_reply_contract import PacingBusy
-from .turn_socket import check_job, run_turn, SubscriptionLimit, MAX_FRAME
+from .turn_socket import view_label, check_job, run_turn, SubscriptionLimit, MAX_FRAME
 
 
 def _unconfirmed_delegation(call):
@@ -33,7 +33,7 @@ def _unconfirmed_delegation(call):
     return isinstance(args, dict) and {"task"} <= args.keys() <= {"task", "effort", "worker_plugin"}
 
 
-def _drawing_available(log, outcome, turns):
+def _drawing_available(log, outcome, turns, drawings=()):
     """Only a fresh request or its completed non-drawing turn can start a drawing."""
     accepted = [(log.calls[k]["name"], r["turn"]) for k, r in log.results.items()
                 if r.get("accepted") and r.get("turn") and k in log.calls
@@ -42,7 +42,7 @@ def _drawing_available(log, outcome, turns):
         return not accepted and not turns
     event = outcome["turn"]
     completed = event.get("turn_id")
-    return (event.get("status") == "completed" and not set(turns).difference({completed})
+    return (completed not in drawings and event.get("status") == "completed" and not set(turns).difference({completed})
             and len(accepted) == 1 and accepted[0][0] in ("delegate", "steer")
             and accepted[0][1] == completed)
 
@@ -65,6 +65,7 @@ class ThreadTurn:
         self.chat_slots = chat_slots
         self.started = False
         self.turns = {}
+        self.drawings = {}
         self.requests = {}
         self.superseded = set()
         self.retries = {}
@@ -463,8 +464,27 @@ class ThreadTurn:
                     return {"error": "Live drawing unavailable or already forwarded"}
             elif delegated:
                 return {"error": "Already forwarded"}
-            result = await self.forward(request, name, args, log, key, parts)
+            def describe(brief):
+                model = worker_models(active, field="status_model").get("maple-view")
+                if model:
+                    return panes.drawing(log.scope, lambda: view_label(
+                        self.service.composer, self.service.sandbox_uid, request.event_id, model, brief, request.text))
+
+            finish = describe(args["brief"]) if name == "prepare_view" and panes else None
+            try:
+                result = await self.forward(request, name, args, log, key, parts)
+                if finish and result.get("accepted"):
+                    self.drawings[result["turn"]] = finish
+                    finish = None
+            finally:
+                if finish:
+                    finish()
             if result.get("accepted"):
+                turn = result["turn"]
+                if name == "steer" and turn in self.drawings:
+                    self.drawings.pop(turn)()
+                    if updated := describe(args["change"]):
+                        self.drawings[turn] = updated
                 pending = False
                 delegated = result
                 if name == "prepare_view":
@@ -479,7 +499,7 @@ class ThreadTurn:
             event["images"] = True
         prior_dispatch = delegated
         if (panes and self.view_model and not occurrence and log.remaining > 1
-                and _drawing_available(log, outcome, self.turns)):
+                and _drawing_available(log, outcome, self.turns, self.drawings)):
             event["live_view"] = True
         parts = ()
         if self.attachment_token and not occurrence and outcome is None:
@@ -569,6 +589,8 @@ class ThreadTurn:
                                                         "attempt": attempts, "error": type(error).__name__}).encode())
                     if attempts < 4:
                         return  # Keep completion pending and retain the original answer.
+                if finish := self.drawings.pop(turn, None):
+                    finish()
                 self.superseded.discard(turn)
                 self.occurrences.pop(turn, None)
                 self.requests.pop(turn, None)

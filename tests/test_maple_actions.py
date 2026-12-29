@@ -201,6 +201,8 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_drawing_available(log, done, {"research"}))
         self.assertFalse(_drawing_available(log, done, {"other"}))
         self.assertFalse(_drawing_available(log, dict(turn=dict(turn_id="other", status="completed")), {}))
+        log.calls["a"] = dict(name="steer")
+        self.assertFalse(_drawing_available(log, done, {"research"}, {"research"}))
         log.calls["b"] = dict(name="prepare_view")
         log.results["b"] = dict(accepted=True, turn="drawing")
         self.assertFalse(_drawing_available(log, done, {}))

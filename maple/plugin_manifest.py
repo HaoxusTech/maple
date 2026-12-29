@@ -25,6 +25,7 @@ def load_plugin_manifest(path):
         for plugin in plugins:
             if isinstance(plugin,dict):
                 plugin.pop('tools',None)
+                plugin.pop('status_model',None)
                 plugin.pop('worker_model',None)  # Routing stays on the host.
                 plugin.pop('schedules',None)  # Only InkBox installs background tasks.
     if (not isinstance(plugins,list) or any(not isinstance(plugin,dict) or set(plugin)!=_FIELDS
@@ -35,15 +36,15 @@ def load_plugin_manifest(path):
     return plugins
 
 
-def worker_models(enabled, path=Path(__file__).resolve().parents[1] / "config/plugin-manifest.json"):
+def worker_models(enabled, path=Path(__file__).resolve().parents[1] / "config/plugin-manifest.json", *, field="worker_model"):
     """Resolve only operator-pinned models for plugins active in this profile."""
     if not enabled:
         return {}
     from .tui import codex_model_options
     models = {}
     for plugin in json.loads(Path(path).read_bytes()):
-        if plugin["id"] in enabled and "worker_model" in plugin:
-            model = plugin["worker_model"]
+        if plugin["id"] in enabled and field in plugin:
+            model = plugin[field]
             if not codex_model_options(model, None):
                 raise ValueError("Expected a plugin worker model")
             models[plugin["id"]] = model

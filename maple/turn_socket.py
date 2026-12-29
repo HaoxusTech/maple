@@ -110,20 +110,31 @@ async def run_turn(path, uid, event, log, effect):
         await writer.wait_closed()
 
 
+async def _query(path, uid, event):
+    """One read-only request with no access to the action interface."""
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+        verify_peer(writer, uid)
+        await send(writer, [event, 0])
+        return await receive(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 async def check_job(path, uid, job):
-    """Read back a job without a model turn or access to the action interface."""
     async with asyncio.timeout(25):
-        reader, writer = await asyncio.open_unix_connection(path)
-        try:
-            verify_peer(writer, uid)
-            await send(writer, [{"verify_job": job}, 0])
-            result = await receive(reader)
-            if isinstance(result, dict) and result.get("status") in ("verified", "partial", "unverified"):
-                return result
-            return {"status": "unverified"}
-        finally:
-            writer.close()
-            await writer.wait_closed()
+        result = await _query(path, uid, {"verify_job": job})
+        if isinstance(result, dict) and result.get("status") in ("verified", "partial", "unverified"):
+            return result
+        return {"status": "unverified"}
+
+
+async def view_label(path, uid, source, model, brief, original):
+    async with asyncio.timeout(8):
+        label = await _query(path, uid, {"view_label": [source, model, brief, original]})
+        if isinstance(label, str) and 0 < len(label) <= 180:
+            return " ".join(label.split())
 
 
 async def serve(path, uid, gid, model, plugins, records):
@@ -133,6 +144,10 @@ async def serve(path, uid, gid, model, plugins, records):
         try:
             verify_peer(writer, uid)
             event, remaining = await receive(reader)
+            if "view_label" in event:
+                async with asyncio.timeout(8):
+                    await send(writer, await model.view_label(*event["view_label"]))
+                return
             if "verify_job" in event:
                 await send(writer, await records.verify(**event["verify_job"]))
                 return

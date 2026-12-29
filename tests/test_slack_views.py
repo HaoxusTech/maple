@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from unittest import skipUnless
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import test_calendar as cal
 from test_maple_actions import call
@@ -391,6 +391,46 @@ class SlackViewTest(IsolatedAsyncioTestCase):
             self.assertEqual(await ws.receive_json(), {"report": NEXT, "revision": 2, "updating": True})
         self.assertEqual(await ws.receive_json(), {"updating": False})
 
+    async def test_descriptive_label_survives_transport(self):
+        from maple.turn_socket import view_label
+        label = "Switching the book club turnout chart to a line chart with prominent dots and value labels."
+        with patch("maple.turn_socket._query", AsyncMock(return_value=label)):
+            self.assertEqual(await view_label(None, 0, "", "", "", ""), label)
+
+    async def test_progress_survives_reopen_and_ignores_late_labels(self):
+        panes = self.f.panes
+        row = panes.live[self.key]
+        ws = await self.connect(await self.token())
+        await ws.receive_json()
+        slow = asyncio.Future()
+        finish = panes.drawing(row.snapshot.scope, lambda: slow)
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        latest = panes.drawing(row.snapshot.scope, AsyncMock(return_value="Comparing returns"))
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        self.assertEqual((await ws.receive_json())["label"], "Comparing returns")
+        slow.set_result("Previous request")
+        again = await self.connect(await self.token())
+        state = await again.receive_json()
+        self.assertEqual(state["label"], "Comparing returns")
+        self.assertEqual(state["report"], FIRST)
+        finish()
+        self.assertEqual((await ws.receive_json())["label"], "Comparing returns")
+        latest()
+        self.assertEqual(await ws.receive_json(), {"updating": False})
+        self.assertFalse(row.labels)
+
+    async def test_status_model_failure_does_not_lose_chart(self):
+        panes = self.f.panes
+        row = panes.live[self.key]
+        ws = await self.connect(await self.token())
+        await ws.receive_json()
+        finish = panes.drawing(row.snapshot.scope, AsyncMock(side_effect=TimeoutError))
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        await panes.publish(panes.prepare(row.snapshot.scope, NEXT), "12345678.101")
+        self.assertEqual((await ws.receive_json())["report"], NEXT)
+        finish()
+        self.assertEqual(await ws.receive_json(), {"updating": False})
+
     async def test_isolation_and_replay(self):
         f = self.f
         self.assertNotIn("DEMO", json.dumps(f.card))
@@ -677,7 +717,7 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
         delivery = SimpleNamespace(receipts=self.scope, principal=OWNER, worker=worker,
                                    native_sessions=AsyncMock(), session_ledger=AsyncMock())
         service = SimpleNamespace(coordinator=SimpleNamespace(delivery=delivery, audit=self.audit),
-                                  composer=Path(__file__), sandbox_uid=0, view_panes=True,
+                                  composer=Path(__file__), sandbox_uid=0, view_panes=Mock(),
                                   active_plugins={"maple-view"})
         turn = ThreadTurn(service, None, None, None)
         turn.start_worker = AsyncMock()
@@ -704,6 +744,7 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
             await turn.process(self.request)
             await turn.process(self.request, observation="data-done",
                                outcome={"turn":{"turn_id":"data","status":"completed"}})
+        service.view_panes.drawing.assert_called_once()
         research, drawing = worker.send.await_args_list
         self.assertNotIn("worker_model", research.kwargs)
         self.assertTrue(turn.view_model)
