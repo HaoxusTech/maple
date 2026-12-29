@@ -15,7 +15,7 @@ from .audit_latch import AuditLatch
 from .collector_health import WorkerEventSourceLost
 from .native_user_sessions import SlackConversation
 from .plugin_manifest import valid_plugin_id
-from .receipt_storage import ReceiptConflict, receipt_call
+from .receipt_storage import SLACK_DELIVERY_ATTEMPTS, ReceiptConflict, receipt_call
 from .slack_delivery import DeliveryUnavailable
 from .slack_ingress import extract
 from .worker_slots import DEFAULT_CW
@@ -101,7 +101,7 @@ class SharedSlackDelivery:
         """Admit independent roots in receipt order. Busy threads keep their own order."""
         if self.closed or await self.pause_status():
             return False
-        pending = await self.receipts.pending(max_attempts=4)
+        pending = await self.receipts.pending(max_attempts=SLACK_DELIVERY_ATTEMPTS)
         regular = {source for source, _ in pending}
         work = [(row["source"], bytes(row["raw_frame"]), None, row) for row in self.saved]
         work.extend((source, raw, None, None) for source, raw in pending + self.quiet)
@@ -170,7 +170,7 @@ class SharedSlackDelivery:
             receipts = turn.receipts
             if await receipts.delivery_paused():
                 return
-            attempt = await receipts.begin(request.event_id, max_attempts=4)
+            attempt = await receipts.begin(request.event_id, max_attempts=SLACK_DELIVERY_ATTEMPTS)
             try:
                 if not verified and (await self.identity.resolve(request))[0] != turn.principal:
                     raise DeliveryUnavailable("The verified principal changed")
@@ -294,7 +294,7 @@ class SharedSlackDelivery:
                     break  # Reopen queued messages with the newly selected profile.
                 entry["wake"].clear()
                 paused = await receipts.delivery_paused()
-                pending = [] if paused else await receipts.pending(max_attempts=4)
+                pending = [] if paused else await receipts.pending(max_attempts=SLACK_DELIVERY_ATTEMPTS)
                 request = extract(pending[0][1], team_id=self.team_id, bot_id=self.bot_id) if pending else None
                 if request is not None:
                     continue

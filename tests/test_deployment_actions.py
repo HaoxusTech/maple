@@ -235,6 +235,17 @@ print(json.dumps(dict(status="partial", count=2, job=job, due=due, zone=zone)))
         await restarted.recover()
         self.assertEqual((await restarted.control("upgrade-check", "-"))["event"], self.request.event_id)
 
+    async def test_upgrade_waits_only_while_delivery_can_still_retry(self):
+        service = await release_fixture(self, self.secret.parent, SimpleNamespace())
+        event = self.request.event_id
+        for _ in range(4):
+            self.assertFalse(await service.idle())
+            await self.store.uncertain(event, await self.store.begin(event))
+        self.assertTrue(await service.idle())
+        self.assertIn(event, [key for key, _ in await self.store.pending()])
+        await self.message("What about tomorrow?")
+        self.assertFalse(await service.idle())
+
     async def test_owner_only_cancel_busy_verify_and_notify_once(self):
         sender = SimpleNamespace(post=AsyncMock(return_value=dict(delivered=True, thread="confirmed", fidelity="exact")))
         service = await release_fixture(self, self.secret.parent, sender)
