@@ -377,18 +377,8 @@ class DockerUserSandbox:
                         'print(json.dumps(verified_profile_catalog(sys.argv[1],sys.argv[2],int(sys.argv[3]))))',
                         '/approved-skills',digest,str(uid))
                     modules=json.loads(raw)
-                    from .plugin_manifest import valid_package_metadata, valid_plugin_id
-                    if not isinstance(modules,dict):
-                        raise ValueError('Verified module selection is invalid')
-                    for name, entry in modules.items():
-                        if (not valid_plugin_id(name) or not isinstance(entry,dict)
-                                or set(entry) != {"repository","revision","metadata"}
-                                or type(entry["repository"]) is not int or entry["repository"] <= 0
-                                or not isinstance(entry["revision"],str) or not _REVISION.fullmatch(entry["revision"])):
-                            raise ValueError('Verified module pin is invalid')
-                        item = entry["metadata"]
-                        if item is not None and (not valid_package_metadata(item) or item["id"] != name):
-                            raise ValueError('Verified module metadata is invalid')
+                    from .approved_skills import validate_profile_catalog
+                    validate_profile_catalog(modules)
                 except (OSError,TimeoutError,RuntimeError,ValueError) as error:
                     await self._record('chat_profile_unavailable',principal=principal,
                                        manifest_sha256=digest,error=type(error).__name__)

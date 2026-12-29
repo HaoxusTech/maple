@@ -126,6 +126,27 @@ eligible verified email to its own array of volumes.
 }
 ```
 
+Before switching Slack, check the base and every configured volume with the
+candidate image. Use each volume's recorded digest and owner UID. Set
+`sandbox_user` to the deployment's non-root sandbox UID and GID pair.
+
+```sh
+docker run --rm --pull=never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user "$sandbox_user" \
+  --mount "type=volume,source=$volume,target=/approved-skills,readonly,volume-nocopy" \
+  --entrypoint python3 "$candidate" -B -c '
+import sys
+from maple.approved_skills import verified_profile_catalog
+print(sorted(verified_profile_catalog("/approved-skills", sys.argv[1], int(sys.argv[2]))))
+' "$manifest_sha256" "$owner_uid"
+```
+
+Check that each command exits successfully and prints the intended module
+names. On failure keep the running service, rebuild incompatible profiles
+from reviewed pins and repeat the check. Older profiles may lack the
+repository ID. Never infer that ID from a plugin name or edit a signed-off
+snapshot in place.
+
 Use one volume per permitted nonempty combination, keeping the same base
 and a consistent pin for every shared plugin. Preserve other accounts and
 combinations. The empty selection uses the base. Apply the configuration

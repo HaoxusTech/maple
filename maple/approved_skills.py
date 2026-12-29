@@ -301,9 +301,32 @@ def verified_module_selection(directory, manifest_sha256, owner_uid):
 def verified_profile_catalog(directory, manifest_sha256, owner_uid):
     """Return only the pin and public description for each selected package."""
     modules = _verified_modules(directory, manifest_sha256, owner_uid)
-    return {name: {"repository": entry["approval"]["repository_id"],
-                   "revision": entry["approval"]["revision"], "metadata": entry.get("metadata")}
-            for name, entry in modules.items()}
+    catalog = {}
+    for name, entry in modules.items():
+        approval = entry.get("approval")
+        if not isinstance(approval, dict):
+            raise ValueError("Rebuild the approved profile from its reviewed repository pin")
+        catalog[name] = {"repository": approval.get("repository_id"), "revision": approval.get("revision"),
+                         "metadata": entry.get("metadata")}
+    validate_profile_catalog(catalog)
+    return catalog
+
+
+def validate_profile_catalog(modules):
+    """Use the same checks before switch-over and at the host boundary."""
+    from .plugin_manifest import valid_package_metadata, valid_plugin_id
+    if not isinstance(modules, dict):
+        raise ValueError("Verified module selection is invalid")
+    for name, entry in modules.items():
+        if (not valid_plugin_id(name) or not isinstance(entry, dict)
+                or set(entry) != {"repository", "revision", "metadata"}
+                or type(entry["repository"]) is not int or entry["repository"] <= 0
+                or not isinstance(entry["revision"], str)
+                or not re.fullmatch("[0-9a-f]{40}", entry["revision"])):
+            raise ValueError("Rebuild the approved profile with the reviewed repository ID and revision")
+        item = entry["metadata"]
+        if item is not None and (not valid_package_metadata(item) or item["id"] != name):
+            raise ValueError("Verified module metadata is invalid")
 
 
 def verified_chat_profile(directory, manifest_sha256, owner_uid, *, include_metadata=False):
