@@ -346,12 +346,31 @@ class ThreadTurn:
         profiles = getattr(self.service, "plugin_profiles", None)
         active = getattr(self.service, "active_plugins", frozenset())
         panes = getattr(self.service, "view_panes", None)
-        prior_results = set(log.results)
+        view = None
+
+        async def rendered(key):
+            nonlocal view
+            view = None
+            if not self.plugin_changed and not await self.profile_stale():
+                view = await panes.from_render(log, key)
+            if not view:
+                return {"error": "Board unavailable"}
+            if view.key not in panes.live:
+                return  # The first card establishes access through reviewed Slack delivery.
+            change, view = view, None
+            if not await panes.update(change, log):
+                return {"error": "Board change was not applied"}
+            if await self.profile_stale():
+                await panes.revoke(change.key)
+                return {"error": "Board unavailable"}
+            return {"board_updated": True}
+
+        if panes:
+            log.on_render = rendered
 
         async def post(key, content):
-            nonlocal posted
-            view = await panes.from_turn(log, prior_results) if panes and not self.plugin_changed else None
-            if view and await self.profile_stale():
+            nonlocal posted, view
+            if view and (self.plugin_changed or await self.profile_stale()):
                 view = None
             options = {"view": view, "view_log": log} if view else {}
             async with panes.updating(view) if view else nullcontext():
@@ -446,6 +465,8 @@ class ThreadTurn:
                 if posted:
                     return {"error": "A reply was already sent in this turn"}
                 if args.get("silent"):
+                    if view:
+                        return await post(key, view.report["title"])
                     posted = True
                     await log.append("silent", key, {"observation": observation})
                     await finish_reactions()

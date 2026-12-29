@@ -55,7 +55,11 @@ class RemoteLog:
         return await self.request("effect", key)
 
     async def finish(self, key, result):
-        await self.request("finish", key, result)
+        feedback = await self.request("finish", key, result)
+        if feedback:
+            if "error" in feedback:
+                result.clear()
+            result.update(feedback)
 
 
 async def run_turn(path, uid, event, log, effect):

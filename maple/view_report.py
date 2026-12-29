@@ -105,6 +105,9 @@ def pane_feedback(result):
     report = result.get("report")
     if not valid_report(report):
         return result
+    if result.get("board_updated"):
+        return {"board_updated": True, "text": result["text"],
+                "guidance": "The board already changed. Stay silent for a visual-only edit unless the person needs a reply."}
     if report["type"] in ("comparison", "trend", "canvas"):
         return dict(chart_delivery="slack_pane", text=result["text"])
     lines = result["text"].splitlines()

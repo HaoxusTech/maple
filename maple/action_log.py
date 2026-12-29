@@ -11,6 +11,8 @@ _TABLE = "maple_slack_receipts.actions"
 
 
 class ActionLog:
+    on_render = None
+
     def __init__(self, receipts, request, principal, audit):
         if not (request.user_id == receipts.user_id and request.team_id == receipts.team_id
                 and principal == receipts.principal and request.thread_ts):
@@ -26,6 +28,7 @@ class ActionLog:
         self.dispositions = set()
         self.observations = {}
         self.occurrence = {}
+        self.request_order = 0
 
     async def append(self, kind, key, payload):
         async with self.receipts._operation() as db:
@@ -58,6 +61,8 @@ class ActionLog:
             data = json.loads(row["payload"])
             kind, key = row["kind"], row["key"]
             if row["source"] == self.source:
+                if kind in ("user", "occurrence"):
+                    self.request_order = row["sequence"]
                 if kind in ("maple", "silent", "undelivered"):
                     self.dispositions.add(data.get("observation"))
                 if kind == "worker":
@@ -235,8 +240,10 @@ class ActionLog:
             raise ValueError("Unreserved action")
         if not await self.append("result", key, result):
             raise RuntimeError("Already recorded an outcome")
-        self.active.pop(key)
+        call = self.active.pop(key)
         self.results[key] = result
+        if self.on_render and call["name"] == "view_render" and result.get("report"):
+            return await self.on_render(key)
 
 
 async def saved_completions(receipts):
