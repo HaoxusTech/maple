@@ -133,6 +133,8 @@ class ThreadTurn:
             payload = dict(request_id=key, original_message=request.text, history=history,
                            dispatched_at=datetime.now(timezone.utc).isoformat(), timezone=self.zone,
                            instruction=directive)
+            if name == "delegate" and self.view_model and "occurrence" not in args:
+                payload["instruction"] += "\nReturn verified facts for any live board. A separate drawing turn creates it."
             if "occurrence" in args:
                 if args.get("plugin"):
                     # The activation message provides a destination, not today's task.

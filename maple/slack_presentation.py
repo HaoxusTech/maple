@@ -91,7 +91,8 @@ def needs_safe_fallback(text):
 def safe_preview(text, notice):
     """Do not let Slack turn Unicode symbols in a preview into long aliases."""
     safe = ''.join(' ' if (unicodedata.category(char)=='Cc' and char not in ('\n','\t')
-                   or ord(char) > 127 and char not in _NUMERIC_SYMBOLS and (unicodedata.category(char)[0] in ('S', 'P', 'C')
+                   or ord(char) > 127 and char not in _NUMERIC_SYMBOLS and (unicodedata.category(char)[0] in ('S', 'C')
+                   or char in ('\u203c', '\u2049', '\u3030', '\u303d')
                    or char in ('\ufe0e', '\ufe0f', '\u20e3'))) else char for char in text)
     return prefix_within(safe, MAX_VISIBLE_CHARS-visible_length(notice)).rstrip() + notice
 

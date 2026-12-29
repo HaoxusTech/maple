@@ -32,6 +32,23 @@ def call(index, name="say", **args):
 
 
 class ActionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_drawing_precedes_publication(self):
+        class Board(dict):
+            def actions(self):
+                return {"view_render": Action("Publish a drawing", schema())}
+
+        with tempfile.TemporaryDirectory() as home:
+            for drawing in (True, False):
+                async def model(source, inputs, tools):
+                    offered = {tool["name"] for tool in tools}
+                    self.assertEqual("prepare_view" in offered, drawing)
+                    self.assertEqual("view_render" in offered, not drawing)
+                    return [call(1, content="Here is the comparison.")]
+
+                await converse(dict(source="event:view", history=[], text="Can you show me how they compare?",
+                                    live_view=drawing, view_pane=True),
+                               Log(), model, home=home, plugins=[], records=Board())
+
     async def test_forgetting_the_last_preference_clears_only_the_selected_note(self):
         with tempfile.TemporaryDirectory() as home:
             catalog = Path(home) / "catalog.json"

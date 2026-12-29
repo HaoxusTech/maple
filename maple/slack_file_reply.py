@@ -1,5 +1,6 @@
 """Share one governed full response and reconcile an uncertain Slack share."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -161,9 +162,16 @@ class _FileExecutor:
                     'channel_id': binding['channel'], 'thread_ts': binding['thread_ts'],
                     'initial_comment': self.expected['preview']})
                 if not completed['ok']: raise ValueError('Slack did not confirm the file share')
-            info = await self._api(session, 'files.info', params={'file': file_id})
-        timestamp = _share_timestamp(info, file_id=file_id, channel=binding['channel'],
-                                     thread=binding['thread_ts'])
+            # Slack may acknowledge the upload before its thread appears in files.info.
+            # Only repeat the read, never the upload or share.
+            for delay in (0, .25, .5, 1):
+                if delay:
+                    await asyncio.sleep(delay)
+                info = await self._api(session, 'files.info', params={'file': file_id})
+                timestamp = _share_timestamp(info, file_id=file_id, channel=binding['channel'],
+                                             thread=binding['thread_ts'])
+                if timestamp or (not info['ok'] and info.get('error') != 'file_not_found'):
+                    break
         if (timestamp is None or 'filename' in binding and
                 (info['file'].get('name') != filename or info['file'].get('size') != self.expected['bytes'])):
             raise ValueError('Slack did not confirm the expected file in the requested thread')

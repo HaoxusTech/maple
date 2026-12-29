@@ -135,6 +135,9 @@ async def converse(event, journal, model, *, home, plugins, records):
                                      web=event.get("web", False), images=event.get("images", False),
                                      live_view=event.get("live_view", False))
     actions.update(records.actions())
+    if event.get("live_view"):
+        # A research result is input to the drawing turn, not a drawing receipt.
+        actions.pop("view_render", None)
     plugins = [dict(item, installed=True) if item["id"] in event.get("installed", ()) else item
                for item in plugins]
     if "plugin_access" in event:

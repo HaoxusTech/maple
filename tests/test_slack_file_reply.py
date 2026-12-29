@@ -35,7 +35,8 @@ class SlackFilePresentationTest(unittest.TestCase):
     def test_unicode_preview_keeps_readable_text_and_excludes_expanding_emoji(self):
         text='Bonjour à tous — prêt 🙂 ' * 100
         preview=file_preview(text)
-        self.assertIn('Bonjour à tous',preview)
+        self.assertIn('Bonjour à tous — prêt',preview)
+        self.assertIn('3–8% isn’t 38%。', file_preview('3–8% isn’t 38%。' * 120))
         self.assertNotIn('🙂',preview)
         self.assertIn('full response attached',preview)
         self.assertLessEqual(visible_length(preview),1024)
@@ -59,6 +60,7 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
         self.outbox = Associations(); self.requests = []; self.shared = {}; self.uploads = {}
         self.fail_upload = False; self.lose_share_response = False; self.wrong_thread = False
         self.bad_upload_url = False
+        self.pending_reads = 0
         self.filename = 'maple-response.txt'
         self.preview = file_preview('Full answer: ' + '🙂' * 1100)
 
@@ -90,6 +92,9 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
 
         async def info(request):
             file_id = request.query['file']; self.requests.append(('info', file_id))
+            if self.pending_reads:
+                self.pending_reads -= 1
+                return web.json_response({'ok': True, 'file': {'id': file_id, 'shares': {}}})
             shared = self.shared.get(file_id)
             if shared is None: return web.json_response({'ok': False, 'error': 'file_not_found'})
             thread = '999.99' if self.wrong_thread else shared['thread']
@@ -149,6 +154,11 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([kind for kind, _ in self.requests], ['get_url', 'upload', 'complete', 'info'])
         self.assertNotIn('temporary-secret', repr(self.writer.rows))
         self.assertNotIn('xoxb-fixture-secret', repr(self.writer.rows))
+
+    async def test_waits_for_thread_metadata_without_reposting(self):
+        self.pending_reads = 1
+        self.assertEqual((await self.post())['thread'], 'confirmed')
+        self.assertEqual([op for op, _ in self.requests], ['get_url', 'upload', 'complete', 'info', 'info'])
 
     async def test_ambiguous_completion_recovers_by_file_id_without_reposting(self):
         self.lose_share_response = True
