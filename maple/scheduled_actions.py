@@ -223,8 +223,9 @@ async def due_actions(receipts, now, after=("", 0), *, fixed=None):
             JOIN maple_slack_receipts.requests r ON r.event_id=a.source
             JOIN maple_slack_receipts.observations o ON o.sequence=r.first_observation
             WHERE a.team=$1 AND a.kind IN ('schedule','advance') AND a.payload->>'due' <= $2
-              AND NOT EXISTS (SELECT 1 FROM maple_slack_receipts.user_delivery_pause u
-                              WHERE u.user_id=a.person AND u.paused)
+              AND ($6::boolean IS NULL OR NOT EXISTS (
+                  SELECT 1 FROM maple_slack_receipts.user_delivery_pause u
+                  WHERE u.user_id=a.person AND u.paused))
               AND ($6::boolean IS NULL OR (a.payload->>'action' = 'say') = $6)
               AND (a.payload->>'due',a.sequence) > ($3::text,$4::bigint)
               AND {_OPEN}
