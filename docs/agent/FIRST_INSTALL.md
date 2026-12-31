@@ -36,7 +36,7 @@ and implementation questions require no private GitHub credentials.
 ## Configure the trusted services
 
 Use the same committed checkout on the host. On Ubuntu 24.04 install
-`ca-certificates git python3-venv python3-aiohttp python3-pyte python3-yaml`.
+`ca-certificates git python3-venv python3-aiohttp python3-pyte python3-yaml python3-pil poppler-utils`.
 Use an operator-owned virtual environment outside Git, readable by the
 service accounts. Activate it in each service shell.
 
@@ -102,6 +102,22 @@ python3 -m scripts.run_checkbox_service --state-directory "$CHECK/review" \
   --review-socket "$BUS/check.sock" --audit-socket "$BUS/review-audit.sock" \
   --inkbox-uid "$INK_UID" --audit-peer-uid "$CHECK_UID" \
   --audit-outbox-postgres-secret-file "$CHECK/review.uri" --development-allow-all
+```
+
+As the database administrator, connect to the new receipt database with
+psql and run this query once.
+
+```sql
+SELECT queue_id FROM maple_slack_receipts.delivery_pause WHERE singleton;
+```
+
+Save that UUID alongside the Slack app configuration in InkBox. Set the
+same value in the service environment before first start and every restart.
+Do not look it up automatically on startup. A mismatch should stop startup
+so the app cannot silently switch queues.
+
+```sh
+export MAPLE_SLACK_QUEUE_ID='<saved queue UUID>'
 ```
 
 Run the Slack service as InkBox.

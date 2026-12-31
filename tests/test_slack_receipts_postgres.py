@@ -2408,6 +2408,25 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(host._timers), 2 * PAGE_SIZE)
         self.assertGreater(len(host._timers), 0)
 
+    async def test_paused_backlog_does_not_hide_another_owners_reminder(self):
+        from datetime import datetime, timezone
+        from maple.action_log import ActionLog
+        from maple.scheduled_actions import PAGE_SIZE, due_actions
+        due = datetime.now(timezone.utc)
+        for user, email, count in (("U1", "owner@example.org", PAGE_SIZE), ("U2", "bob@example.org", 1)):
+            raw = json.loads(frame("Remind me to call home.", "E"+user, "Ev"+user))
+            raw["payload"]["event"].update(user=user, channel="D"+user[1:])
+            req = await self.store.ingest(json.dumps(raw).encode(), team_id="T1", bot_id="B1")
+            scope = self.store.scope(principal=email, user_id=user)
+            log = ActionLog(scope, req, email, Audit())
+            for i in range(count):
+                await log.append("schedule", str(i), dict(due=due.isoformat(), action="say"))
+        alice = self.store.scope(principal="owner@example.org", user_id="U1")
+        await alice.set_delivery_paused(True)
+        self.assertEqual([r["person"] for r in await due_actions(self.store, due, fixed=True)], ["U2"])
+        await alice.set_delivery_paused(False)
+        self.assertEqual(len(await due_actions(self.store, due, fixed=True)), PAGE_SIZE)
+
     async def test_scoped_receipts_share_ids_and_refuse_other_users(self):
         alice=self.store.scope(principal='owner@example.org',user_id='U1')
         bob=self.store.scope(principal='Bob@EXAMPLE.org',user_id='U2')
