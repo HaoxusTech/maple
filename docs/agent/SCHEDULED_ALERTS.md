@@ -32,9 +32,19 @@ in `cron`. A cron expression without
 profile. Each recurring match uses local wall time. Skip nonexistent minutes
 and run an ambiguous wall minute once.
 
-The shared host reads one page of up to 32 due records per second. The
-next page starts after the last due time and sequence, even when every
-thread in the page is busy. Fixed messages have their own delivery slot.
+InkBox scans PostgreSQL at startup and at seconds 09, 19, 29, 39, 49 and
+59. It pages through overdue work and the next 11 seconds in batches of 32.
+Local registrations, edits and resume wake the scanner between ticks. A
+timer sleeps until the deadline without holding a worker or connection.
+Overlapping scans share the timer by schedule sequence. On restart the
+database supplies the pending work again.
+
+For fixed messages, InkBox verifies the owner and opens or shares the
+thread's normal audited Slack sender. It needs no Sandbox. The database
+claim at delivery time prevents an edited or cancelled timer from sending.
+Timer wakeup, claim, HTTP submission and delivery confirmation are distinct
+events. Match timing logs by sequence and Unix milliseconds. Slack pacing,
+host load and network delay can still affect delivery.
 Scheduled calculations use the shared coding capacity.
 The original user, principal,
 channel and thread must still match. A unique successor record claims each

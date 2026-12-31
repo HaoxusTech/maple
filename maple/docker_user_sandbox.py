@@ -6,6 +6,7 @@ and native home, plus the shared workspace; they never receive Docker access.
 
 import asyncio
 from contextlib import asynccontextmanager
+from collections import OrderedDict
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import socket
 import stat
 import struct
 import uuid
+from weakref import WeakValueDictionary
 
 from .audit_latch import AuditLatch
 from .cancellation import finish_on_cancel
@@ -199,7 +201,11 @@ class DockerUserSandbox:
         self._check_skill_snapshot=check_snapshot
         self.approved_skill_profiles,self.alternatives=self._parse_approved_skill_profiles(
             {} if approved_skill_profiles is None else approved_skill_profiles)
-        self._chat_modules={}
+        self._chats = {}
+        self._chat_locks = WeakValueDictionary()
+        # Each catalog read is already capped at 1 MiB by _docker.
+        self._chat_modules = OrderedDict()
+        self.profile_cache_limit = 64
         self._chat_modules_lock=asyncio.Lock()
         if approved[0] is not None:
             from .approved_skills import verify_runtime
@@ -298,6 +304,9 @@ class DockerUserSandbox:
                 or not isinstance(user_id, str) or not _SLACK_USER.fullmatch(user_id)):
             raise ValueError('A verified principal and Slack user are required')
         root = self.root / self._runtime_key(principal, conversation)
+        shared = self.root / principal_worktree_id(principal)
+        composer = shared / "mw" / "composer.sock" if conversation else root / "worker" / "composer.sock"
+        chat_model = shared / "models" / root.name if conversation else root / "chat" / "model.sock"
         worker, relay, private = root / 'worker', root / 'relay', root / 'private'
         github=({'github':relay/'github.sock','gh_command':relay/'gh.sock',
                  'gh_executor':root/'gh'/'executor.sock','gh_relay':root/'gh-relay'/'github.sock'}
@@ -314,8 +323,8 @@ class DockerUserSandbox:
             extra.append(SkillRoutePaths(owner,repository,relay/('s'+digest),
                 root/('e'+digest)/'e',root/('r'+digest)/'r'))
         return UserRuntimePaths(worker=worker / 'worker.sock', events=worker / 'events.sock',
-            composer=worker / 'composer.sock', model=relay / 'model.sock', web=relay / 'web.sock',
-            chat_model=root / 'chat' / 'model.sock',
+            composer=composer, model=relay / 'model.sock', web=relay / 'web.sock',
+            chat_model=chat_model,
             health=relay / 'health.sock', state=private / 'inkbox', health_state=private / 'health',
             note=relay / 'notes.sock' if self.session_notes else None,
             history=relay / 'history.sock' if self.worker_history else None,
@@ -329,13 +338,14 @@ class DockerUserSandbox:
         snapshots = self._profiles(principal)
         if not installed and principal not in self.alternatives:
             return None
-        base = await self.initial_chat_modules(principal, use_default=True)
+        catalog = {}
+        base = await self.initial_chat_modules(principal, use_default=True, catalog=catalog)
         if base is None:
             raise ValueError("Unavailable default profile")
         base = frozenset(base)
         selections = {frozenset(): self.approved_skills[1]}
         for snapshot in snapshots:
-            modules = await self.initial_chat_modules(principal, snapshot=snapshot)
+            modules = await self.initial_chat_modules(principal, snapshot=snapshot, catalog=catalog)
             if modules is None:
                 raise ValueError("Unavailable plugin profile")
             added = frozenset(modules) - base
@@ -347,41 +357,48 @@ class DockerUserSandbox:
             if added in selections:
                 raise ValueError("Ambiguous plugin selection")
             selections[added] = snapshot[1]
-        return Profiles(base, selections)
+        return Profiles(base, selections, tuple(entry["metadata"] for entry in catalog.values()
+                                                if entry["metadata"] is not None))
 
-    async def initial_chat_modules(self, principal, *, use_default=False, snapshot=None):
+    async def initial_chat_modules(self, principal, *, use_default=False, snapshot=None, catalog=None):
         """Verify the mounted profile without starting a native worker."""
         snapshot=snapshot or (self.approved_skills if use_default else self._profiles(principal)[0])
         volume,digest,uid=snapshot
         if volume is None:
             return []
         async with self._chat_modules_lock:
-            selected={self.approved_skills, *(p for user in self.approved_skill_profiles for p in self._profiles(user))}
             if snapshot not in (self.approved_skills, *self._profiles(principal)):
                 raise ValueError("Unconfigured snapshot")
-            self._chat_modules={key:value for key,value in self._chat_modules.items() if key in selected}
-            if snapshot not in self._chat_modules:
+            key = (principal if snapshot != self.approved_skills else None, snapshot)
+            if key not in self._chat_modules:
                 try:
                     await self._check_profile_volume(principal,volume,personal=snapshot!=self.approved_skills)
                     raw=await self._docker('run','--rm','--network','none','--read-only','--cap-drop','ALL',
                         '--security-opt','no-new-privileges','--user',f'{self.uid}:{self.gid}',
                         '--mount',f'type=volume,source={volume},target=/approved-skills,readonly,volume-nocopy',
                         '--entrypoint','python3',self.image,'-c',
-                        'import json,sys; from maple.approved_skills import verified_module_selection; '
-                        'print(json.dumps(verified_module_selection(sys.argv[1],sys.argv[2],int(sys.argv[3]))))',
+                        'import json,sys; from maple.approved_skills import verified_profile_catalog; '
+                        'print(json.dumps(verified_profile_catalog(sys.argv[1],sys.argv[2],int(sys.argv[3]))))',
                         '/approved-skills',digest,str(uid))
                     modules=json.loads(raw)
-                    if (not isinstance(modules,list) or any(not isinstance(name,str) or
-                            re.fullmatch(r'[a-z][a-z0-9-]{0,63}',name) is None for name in modules)):
-                        raise ValueError('Verified module selection is invalid')
+                    from .approved_skills import validate_profile_catalog
+                    validate_profile_catalog(modules)
                 except (OSError,TimeoutError,RuntimeError,ValueError) as error:
                     await self._record('chat_profile_unavailable',principal=principal,
                                        manifest_sha256=digest,error=type(error).__name__)
                     return None
-                self._chat_modules[snapshot]=tuple(modules)
+                if len(self._chat_modules) >= self.profile_cache_limit:
+                    self._chat_modules.popitem(last=False)
+                self._chat_modules[key] = modules
                 await self._record('chat_profile_verified',principal=principal,
-                                   manifest_sha256=digest,modules=modules)
-            return list(self._chat_modules[snapshot])
+                                   manifest_sha256=digest,modules=sorted(modules))
+            self._chat_modules.move_to_end(key)
+            modules = self._chat_modules[key]
+            if catalog is not None:
+                for name, entry in modules.items():
+                    if catalog.setdefault(name, entry) != entry:
+                        raise ValueError("A plugin must have the same approved pin across profiles")
+            return list(modules)
 
     async def _docker(self, *arguments, timeout=30):
         process = await asyncio.create_subprocess_exec(str(self.docker), '--host', 'unix://' + str(self.docker_socket),
@@ -405,6 +422,9 @@ class DockerUserSandbox:
     def _prepare(self, paths):
         root = paths.worker.parent.parent
         _directory(root, owner=self.inkbox_uid, mode=0o700)
+        if paths.composer.parent != paths.worker.parent:
+            _directory(paths.composer.parent.parent, owner=self.inkbox_uid, mode=0o700)
+            _directory(paths.composer.parent, owner=self.inkbox_uid, mode=0o2770, group=self.socket_gid)
         _directory(paths.worker.parent, owner=self.inkbox_uid, mode=0o2770, group=self.socket_gid)
         _directory(paths.model.parent, owner=self.inkbox_uid, mode=0o750, group=self.socket_gid)
         _directory(paths.chat_model.parent, owner=self.inkbox_uid, mode=0o750, group=self.socket_gid)
@@ -454,6 +474,7 @@ class DockerUserSandbox:
                 '--owner',owner,'--repository',repository]
         package = self.worker_package if role == 'worker' else self.chat_package
         model_directory = paths.model.parent if role == 'worker' else paths.chat_model.parent
+        socket_dir = paths.composer.parent if role == "chat" else paths.worker.parent
         command = ['create', '--name', name, '--label', 'maple.deployment=' + self.namespace,
             '--label', 'maple.principal=' + key, '--label', 'maple.role=' + role, '--label', 'maple.attempt=' + attempt,
             '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -461,7 +482,7 @@ class DockerUserSandbox:
             '--tmpfs', '/tmp:rw,nosuid,size=536870912,mode=1777', '--workdir', '/opt/maple',
             '--env', 'HOME=/home/maple', '--env', 'TMPDIR=/tmp',
             '--mount', f'type=volume,source={home},target=/home/maple',
-            '--mount', f'type=bind,source={paths.worker.parent},target=/worker',
+            '--mount', f'type=bind,source={socket_dir},target=/worker',
             '--mount', f'type=bind,source={model_directory},target=/relay,readonly']
         if role == 'worker' or self.persona is not None:
             command += ['--mount', f'type=bind,source={package},target=/codex,readonly']
@@ -547,6 +568,8 @@ class DockerUserSandbox:
         else:
             args = ['python3', '-m', 'maple.sandbox_chat', '--uid', str(self.inkbox_uid),
                     '--gid', str(self.socket_gid), '--model', self.chat_model]
+            if conversation_volume is not None:
+                args.append('--shared-chat')
             if self.chat_reasoning_effort:
                 args += ['--effort', self.chat_reasoning_effort]
         return [*command, self.image, *args]
@@ -619,6 +642,8 @@ class DockerUserSandbox:
         runtime_key = self._runtime_key(principal, conversation)
         conversation_volume = None if conversation is None else f'{self.namespace}-{runtime_key}-conversation'
         names = {role:f'{self.namespace}-{runtime_key}-{role}' for role in roles}
+        if conversation is not None:
+            names["chat"] = f"{self.namespace}-{key}-mw"
         self._prepare(paths)
         lease=_claim(paths.state.parent)
         try:
@@ -647,15 +672,19 @@ class DockerUserSandbox:
         self._prepare(paths)
         lease=_claim(paths.state.parent)
         try:
-            self._check_composer(paths)
-            volumes=(await self._docker('volume','ls','--format','{{.Name}}')).splitlines()
-            if volume in volumes:
+            if volume in await self._volume_names(volume):
                 await self._check_conversation_volume(volume,key)
                 if await self._docker('volume','rm',volume)!=volume:
                     raise RuntimeError('Conversation volume deletion was not confirmed')
-            paths.composer.unlink(missing_ok=True)
         finally:
             os.close(lease)
+
+    async def _volume_names(self, *names):
+        # Apply an anchored name filter on the Docker host. A full volume
+        # listing can exceed the command output cap even for one new chat.
+        pattern = "|".join(re.escape(item) for item in names if item)
+        output = await self._docker("volume", "ls", "--filter", f"name=^({pattern})$", "--format", "{{.Name}}")
+        return set(output.splitlines())
 
     async def _check_conversation_volume(self, volume, key):
         info=json.loads(await self._docker('volume','inspect',volume))
@@ -684,7 +713,8 @@ class DockerUserSandbox:
     @asynccontextmanager
     async def _provision_locked(self, *, principal, user_id, native_thread, paths, key, home, names, defer_worker,
                                 conversation_volume, profile):
-        volumes = set((await self._docker('volume', 'ls', '--format', '{{.Name}}')).splitlines())
+        volumes = await self._volume_names(self.workspace, self.persona, profile[0], home,
+                                           conversation_volume, f'{self.namespace}-{key}-system')
         if self.workspace not in volumes or self.persona is not None and self.persona not in volumes:
             raise ValueError('The shared workspace and persona volumes must already exist')
         approved_volume,approved_digest,_=profile
@@ -725,8 +755,8 @@ class DockerUserSandbox:
             if system in (home,self.workspace,self.persona,approved_volume):
                 raise ValueError('Worker system volume must be separate')
             allocation=self.root/'mapped-root-ids'/'ranges.json'
-            if not allocation.exists() and any(name.startswith(self.namespace+'-') and name.endswith('-system')
-                                               for name in volumes):
+            if not allocation.exists() and await self._docker(
+                    'volume', 'ls', '--filter', 'name=^'+self.namespace+'-.*-system$', '--format', '{{.Name}}'):
                 raise ValueError('Mapped worker identity allocations are missing; preserve existing system volumes')
             subid_base=reserve_mapped_root_ids(allocation.parent,key)
             if system not in volumes:
@@ -811,8 +841,28 @@ class DockerUserSandbox:
                     await launch((role,))
                     ready[role]=True
 
+        # A concurrent thread may borrow this user's chat process, never
+        # another user's home or another profile. Its CW remains thread-local.
+        chat_lock = self._chat_locks.setdefault(key, asyncio.Lock())
+        borrowed_chat = False
         try:
-            await launch(('chat',) if defer_worker else tuple(names))
+            if scoped:
+                async with chat_lock:
+                    if key in self._chats:
+                        current, owner, refs = self._chats[key]
+                        if current != profile:
+                            raise RuntimeError("An active chat uses a different plugin selection")
+                        self._chats[key] = current, owner, refs + 1
+                    else:
+                        await launch(("chat",))
+                        attempted.pop()
+                        containers.pop()
+                        self._chats[key] = profile, attempt, 1
+                    borrowed_chat = True
+                if not defer_worker:
+                    await launch(tuple(r for r in names if r != "chat"))
+            else:
+                await launch(('chat',) if defer_worker else tuple(names))
             yield start_worker if defer_worker else None
         finally:
             closed=True
@@ -825,7 +875,22 @@ class DockerUserSandbox:
                         item=await self._find_owned(name,principal=principal,role=role,attempt=attempt)
                         if item is not None: await self._docker('rm','--force',item['Id'])
                     except Exception as error: errors.append(error)
-                if attempted:
+                if borrowed_chat:
+                    async with chat_lock:
+                        current, owner, refs = self._chats[key]
+                        if refs > 1:
+                            self._chats[key] = current, owner, refs - 1
+                        else:
+                            del self._chats[key]
+                            try:
+                                item = await self._find_owned(names["chat"], principal=principal,
+                                                              role="chat", attempt=owner)
+                                if item is not None:
+                                    await self._docker("rm", "--force", item["Id"])
+                                    containers.append(item["Id"])
+                            except Exception as error:
+                                errors.append(error)
+                if attempted or containers:
                     await self._record('sandbox_user_stopped' if not errors else 'sandbox_user_cleanup_failure',
                                        principal=principal, user_id=user_id, containers=containers)
                 if errors: raise RuntimeError('Sandbox container cleanup was not confirmed') from errors[0]

@@ -19,7 +19,11 @@ async def run(args):
     for item in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(item, stop.set)
     try:
-        runner, site = await PlanGateway(credentials, key).listen(args.port)
+        images = None
+        if args.codex_image_home:
+            from maple.codex_images import CodexImages
+            images = CodexImages(args.codex_image_home)
+        runner, site = await PlanGateway(credentials, key, images=images).listen(args.port)
         if site._server is None:
             raise RuntimeError('Provider listener is unavailable')
         serving = asyncio.create_task(site._server.serve_forever())
@@ -45,6 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--credentials-directory', required=True, type=Path)
     parser.add_argument('--key-file', required=True, type=Path)
+    parser.add_argument('--codex-image-home', type=Path, help='Dedicated signed-in Codex home for images only')
     parser.add_argument('--port', required=True, type=int)
     try:
         asyncio.run(run(parser.parse_args()))

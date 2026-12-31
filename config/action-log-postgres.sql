@@ -15,6 +15,8 @@ CREATE INDEX IF NOT EXISTS action_due ON maple_slack_receipts.actions
     (team,(payload->>'due'),sequence) WHERE kind IN ('schedule','advance');
 CREATE INDEX IF NOT EXISTS action_subscription_limit ON maple_slack_receipts.actions
     (source) WHERE kind='subscription_limit';
+CREATE INDEX IF NOT EXISTS plugin_choice_pending ON maple_slack_receipts.actions
+    (team,sequence) WHERE kind='plugin_choice';
 CREATE INDEX IF NOT EXISTS action_calendar ON maple_slack_receipts.actions
     (team,person,principal,(payload->>'id'),sequence DESC) WHERE kind='calendar';
 CREATE INDEX IF NOT EXISTS action_event_link ON maple_slack_receipts.actions

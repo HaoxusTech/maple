@@ -177,15 +177,19 @@ class SlackReaction:
             confirmed = await self._apply(request=request, action=action, name=name, **source)
             if confirmed and action == 'add' and name in (REPLIED_REACTION, 'x', 'black_square_for_stop'):
                 self.lifecycle.finish(key)
-                await self._remove_eyes(request, **source)
+                removed = await self._remove_eyes(request, **source)
+                if name == 'x' and source.get('worker_event_id') is None:
+                    # The receipt sweeper must keep retrying until both reactions are settled.
+                    return removed
             return confirmed
 
     async def _remove_eyes(self, request, **source):
         try:
-            await self._apply(request=request, action='remove', name='eyes', **source)
+            return await self._apply(request=request, action='remove', name='eyes', **source)
         except (EffectNotApplied, EffectUncertain, ReviewUnavailable, OSError, TimeoutError) as error:
             await self.audit.record('slack_terminal_reaction_cleanup_failed', _encode({
                 'event_id': request.event_id, 'type': type(error).__name__}))
+            return False
 
     async def _apply(self, *, request, principal, worker_event_id, turn_id, action, name,
                      reply_job_id=None):

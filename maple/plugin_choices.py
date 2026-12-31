@@ -12,6 +12,7 @@ class Profiles:
     base: frozenset
     # Exact optional module sets mapped to trusted snapshot digests.
     selections: dict
+    metadata: tuple = ()
 
     @property
     def optional(self):
@@ -37,7 +38,11 @@ class Profiles:
 def inventory(installed, active, profiles, chosen):
     catalog = load_plugin_manifest(Path(__file__).resolve().parents[1] / "config/plugin-manifest.json")
     selected = profiles.base | chosen if profiles else active
-    items = plugin_inventory(catalog, set(installed), active)
+    visible = {item["id"] for item in catalog}
+    if profiles:
+        catalog.extend(profiles.metadata)
+        visible.update(profiles.optional)
+    items = plugin_inventory(catalog, visible.intersection(installed), active)
     for item in items:
         name = item["id"]
         item["selected"] = name in selected

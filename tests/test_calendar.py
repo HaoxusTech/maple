@@ -16,7 +16,7 @@ from maple.action_session import conversation_actions
 from maple.calendar_events import edit_event, event_window
 from maple.calendar_store import calendar_action, publish_reference
 from maple.record_actions import Records
-from maple.scheduled_actions import claim, continue_job, due_actions, jobs, register, steer_job
+from maple.scheduled_actions import cancel_pending, claim, continue_job, due_actions, jobs, register, steer_job
 from maple.thread_turn import ThreadTurn
 from maple.turn_socket import serve
 import test_slack_receipts_postgres as pg
@@ -86,6 +86,88 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
         saved = await self.action("save", title="Basketball", start="2030-03-08T18:00", frequency="weekly")
         return {k: saved[k] for k in ("event", "revision")}
 
+    async def test_retry_is_single_use_and_preserves_budget_across_edits(self):
+        await self.message("Could you save my new address?")
+        args = dict(task="Verify the address before saving", retry=True, delay_seconds=60)
+        self.assertIn("error", await register(self.log, "premature", "delegate", args, ZONE))
+        await self.log.append("worker", "initial", {"status": "uncertain"})
+        await self.log.history()
+        first = await register(self.log, "first", "delegate", args, ZONE)
+        self.assertEqual(first["attempt"], 2)
+        self.assertIn("error", await register(self.log, "again", "delegate", dict(args, delay_seconds=1), ZONE))
+        original = self.log
+        await self.message("Can you check again in five minutes?")
+        pending, = (await jobs(self.log))["jobs"]
+        self.assertTrue((await steer_job(self.log, dict(job=pending["job"], delay_seconds=300)))["applied"])
+        for attempt in (2, 3, 4):
+            pending, = (await jobs(self.log))["jobs"]
+            self.assertEqual(pending["attempt"], attempt)
+            now = datetime.fromisoformat(pending["due"])
+            row, = await due_actions(self.store, now)
+            self.assertEqual(row["source"], original.source)
+            self.assertTrue(await claim(original, row, now))
+            self.assertFalse(await claim(original, row, now))
+            occurrence = "occurrence:" + str(row["sequence"])
+            self.assertIn("error", await continue_job(original, occurrence,
+                          dict(task="Try again", delay_seconds=1), ZONE))
+            results = await asyncio.gather(*(continue_job(original, occurrence, args, ZONE) for _ in range(2)))
+            self.assertEqual(sum(bool(r.get("scheduled")) for r in results), int(attempt < 4))
+        self.assertFalse((await jobs(original))["jobs"])
+
+    async def test_stop_all_serializes_with_repeat_claim_and_pending_edit(self):
+        await self.log.append("user", self.log.source, {"text": self.request.text})
+        await register(self.log, "repeat", "say", dict(content="Bring a pen", cron="0 9 * * *", repeat=True), ZONE)
+        await register(self.log, "timer", "say", dict(content="Take a break", delay_seconds=300), ZONE)
+        recurring, timer = (await jobs(self.log))["jobs"]
+        due = datetime.fromisoformat(recurring["due"])
+        row = next(r for r in await due_actions(self.store, due) if r["sequence"] == recurring["job"])
+        # Concurrent threads share the single deployed receipt owner.
+        origin = self.log
+        await self.message("Please stop all the things I have pending.")
+        await asyncio.gather(claim(origin, row, due),
+                             steer_job(self.log, dict(job=timer["job"], content="Time to stretch")),
+                             cancel_pending(self.log, "all"))
+        self.assertFalse((await jobs(self.log))["jobs"])
+        self.assertFalse(await due_actions(self.store, due + timedelta(days=2)))
+        self.assertFalse(await claim(origin, row, due))
+
+    async def test_expiry_and_private_stop_all(self):
+        args = dict(task="Check whether the booking went through", retry=True, delay_seconds=30)
+        origin = self.log
+        await origin.append("user", origin.source, {"text": self.request.text})
+        await origin.append("worker", "initial", {"status": "uncertain"})
+        await origin.history()
+        deadline = datetime.now(timezone.utc) + timedelta(minutes=10)
+        self.assertIn("error", await register(origin, "late", "delegate",
+                      dict(args, expires_at=deadline.isoformat(), delay_seconds=700), ZONE))
+        notice = "Sorry, the booking window closed before I could confirm your spot."
+        await register(origin, "retry", "delegate", dict(args, expires_at=deadline.isoformat(),
+                                                        expiry_notice=notice), ZONE)
+        row, = await due_actions(self.store, deadline)
+        self.assertFalse(await claim(origin, row, deadline))
+        self.assertFalse(await claim(origin, row, deadline))
+        notification, = await due_actions(self.store, deadline)
+        self.assertEqual(notification["payload"]["action"], "say")
+        self.assertEqual(notification["payload"]["args"], {"content": notice})
+        self.assertTrue(await claim(origin, notification, deadline))
+        self.assertFalse(await claim(origin, notification, deadline))
+        game = await self.game()
+        self.assertFalse((await jobs(origin))["jobs"])
+        await self.message("Remind me tomorrow.")
+        await register(self.log, "one", "say", dict(content="Bring a pen", delay_seconds=100), ZONE)
+        await self.message("Could you check tomorrow?", user="U2", principal="second@example.org")
+        other = self.log
+        await register(other, "two", "delegate", dict(task="Check booking", delay_seconds=60), ZONE)
+        await self.message("Please stop everything I have pending.")
+        result = await cancel_pending(self.log, "stop")
+        self.assertEqual(result["cancelled_jobs"], 1)
+        delayed = await register(origin, "late-event", "say",
+                                 dict(event=game["event"], content="Bring your shoes"), ZONE)
+        self.assertIn("stopped", delayed["error"])
+        self.assertFalse((await jobs(self.log))["jobs"])
+        self.assertEqual(len((await jobs(other))["jobs"]), 1)
+        self.assertIn("error", await register(origin, "late", "delegate", dict(task="Try", delay_seconds=5), ZONE))
+
     async def test_only_one_next_check_on_the_original_thread(self):
         args = dict(task="Look for an opening", delay_seconds=30)
         first = await register(self.log, "check", "delegate", args, ZONE)
@@ -151,6 +233,29 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["kind"] for r in rows], ["advance","undelivered","delivered","schedule"])
         self.assertEqual(rows[2]["text"], "Time to go")
         await self.message("What did I miss?", user="U2", principal="other@example.org")
+        self.assertEqual((await self.log.activity("UTC", day, day))["activity"], [])
+
+    async def test_activity_includes_applied_board_changes_without_requiring_chat(self):
+        await self.message("Could you make the lettering larger?", thread="123.45")
+        day = datetime.now(timezone.utc).date().isoformat()
+        for key in ("original", "larger", "unpublished"):
+            report = {"title": key, "program": "private", "data": "private"}
+            if key != "original":
+                report["summary"] = f"Applied {key}"
+            await self.log.append("result", key, {"report": report})
+        await self.log.append("view_published", "1", {"render": "original"})
+        await self.log.append("view_revision", "2", {"render": "larger"})
+        await self.log.append("view_card", "3", {"board": "private"})
+        await self.log.append("silent", "4", {})
+        await self.message("What is still outstanding?", thread="234.56")
+        rows = (await self.log.activity("UTC", day, day))["activity"]
+        self.assertEqual([(r["kind"], r["title"]) for r in rows],
+                         [("board_updated", "larger"), ("board_updated", "original")])
+        self.assertEqual(rows[0]["summary"], "Applied larger")
+        self.assertIsNone(rows[1]["summary"])
+        self.assertNotIn("private", str(rows))
+        self.assertNotIn("unpublished", str(rows))
+        await self.message("What have we done?", user="U2", principal="other@example.org")
         self.assertEqual((await self.log.activity("UTC", day, day))["activity"], [])
 
     async def test_audit_reaches_past_recent_history_and_excludes_other_people(self):
@@ -299,6 +404,134 @@ class CalendarPostgres(unittest.IsolatedAsyncioTestCase):
                 server.cancel()
                 await asyncio.gather(server, return_exceptions=True)
             return turn
+
+    async def test_retry_survives_restart_and_final_reply_is_not_replayed(self):
+        await self.message("Please remember that my flight leaves at six.")
+        sender = AsyncMock(return_value=dict(delivered=True, thread="confirmed", ts="126.0", fidelity="exact"))
+
+        async def retry(source, inputs, tools):
+            return [call(1, "delegate", retry=True, delay_seconds=60,
+                         task="Check the saved departure time before changing it.",
+                         confirmation="I’ll try saving it again shortly.")]
+
+        event = dict(outcome={"answer": {"text": "The save was not confirmed."}}, observation="first")
+        await self.chat(retry, sender, **event)
+        await self.chat(retry, sender, **event)
+        sender.assert_awaited_once()
+        await self.store.close()
+        self.store = await self._open()
+        self.scope = self.store.scope(principal=OWNER, user_id="U1")
+        self.log = ActionLog(self.scope, self.request, OWNER, self.audit)
+        job, = (await jobs(self.log))["jobs"]
+        self.assertEqual(job["attempt"], 2)
+        now = datetime.fromisoformat(job["due"])
+        row, = await due_actions(self.store, now)
+        self.assertTrue(await claim(self.log, row, now))
+        occurrence = f"occurrence:{row['sequence']}"
+        log = ActionLog(self.scope, self.request, OWNER, self.audit)
+        log.source = occurrence
+        await log.append("occurrence", occurrence, dict(origin=self.request.event_id, attempt=2,
+                         task=job["args"]["task"], due=job["due"]))
+        async def success(source, inputs, tools):
+            self.assertEqual(json.loads(inputs[1]["content"])["scheduled_work"]["attempt"], 2)
+            return [call(2, "say", content="Your departure time is saved.")]
+
+        completed = dict(outcome={"answer": {"text": "Read back the departure at six."}},
+                         observation="verified", occurrence=occurrence)
+        await self.chat(success, sender, **completed)
+        await self.chat(success, sender, **completed)
+        self.assertEqual(sender.await_count, 2)
+        self.assertFalse((await jobs(self.log))["jobs"])
+
+    async def test_stop_all_mcp_cancels_personal_jobs(self):
+        await register(self.log, "one", "say", dict(content="Bring a pen", delay_seconds=120), ZONE)
+        await self.message("Please stop everything I have going.")
+        sender = AsyncMock(return_value=dict(delivered=True, thread="confirmed", ts="126.0", fidelity="exact"))
+        calls = iter([call(1, "stop_all"), call(2, "say", content="I cancelled your reminder.")])
+
+        async def model(source, inputs, tools):
+            return [next(calls)]
+
+        await self.chat(model, sender)
+        sender.assert_awaited_once()
+        self.assertFalse((await jobs(self.log))["jobs"])
+        validate = Draft202012Validator(conversation_actions()["stop_all"].parameters)
+        self.assertFalse(validate.is_valid({"person": "U2"}))
+
+    async def claimed_retry_fixture(self):
+        await self.message("Can you check if my booking went through?")
+        request, origin = self.request, self.log
+        await origin.append("user", origin.source, {"text": request.text})
+        await origin.append("worker", "initial", {"status": "uncertain"})
+        await origin.history()
+        await register(origin, "retry", "delegate", dict(task=request.text, retry=True, delay_seconds=30), ZONE)
+        row, = await due_actions(self.store, datetime.now(timezone.utc) + timedelta(minutes=1))
+        row["payload"]["due"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        worker = AsyncMock(path=__file__)
+        worker.send.return_value = {"turnId": "too-late"}
+        delivery = SimpleNamespace(receipts=origin.receipts, principal=OWNER, worker=worker,
+                                   native_sessions=AsyncMock(), session_ledger=AsyncMock())
+        turn = ThreadTurn(SimpleNamespace(coordinator=SimpleNamespace(delivery=delivery, audit=self.audit)),
+                          None, None, None)
+        turn.started = True
+        return turn, request, row, worker, origin
+
+    async def test_stop_all_during_worker_start_prevents_claimed_retry(self):
+        turn, request, row, worker, origin = await self.claimed_retry_fixture()
+
+        async def stop_while_starting(_):
+            await self.message("Please stop everything.")
+            await cancel_pending(self.log, "stop")
+            return "session"
+
+        worker.session_identity.side_effect = stop_while_starting
+        await turn.scheduled(request, row)
+        worker.session_identity.assert_awaited_once()
+        worker.send.assert_not_awaited()
+        self.assertFalse((await jobs(origin))["jobs"])
+
+    async def test_stop_all_during_submission_interrupts_returned_turn(self):
+        from maple.native_user_sessions import SlackConversation
+        turn, request, row, worker, origin = await self.claimed_retry_fixture()
+        worker.session_identity.return_value = "session"
+        conversation = SlackConversation(request.channel_id, request.thread_ts)
+        controller = SimpleNamespace(live_threads={("U1", conversation): dict(turn=turn, job=row)})
+
+        async def send(*args, **kwargs):
+            async with origin.receipts._operation() as db:
+                dispatch = await db.fetchval(
+                    "SELECT key FROM maple_slack_receipts.actions WHERE kind='dispatch' AND source=$1",
+                    f"occurrence:{row['sequence']}")
+            self.assertEqual(dispatch, args[1])
+            self.assertIn(dispatch, turn.submitting)
+            await self.message("Actually, stop everything please.")
+            stop = await ThreadTurn.stop_pending(controller, self.log, "stop")
+            self.assertEqual(stop["unconfirmed"], 1)
+            worker.direct_turn.assert_not_awaited()
+            return {"turnId": "late"}
+
+        worker.send.side_effect = send
+        await turn.scheduled(request, row)
+        self.assertFalse(turn.submitting)
+        worker.direct_turn.assert_awaited_once()
+        self.assertEqual(worker.direct_turn.await_args.kwargs, dict(thread="session", turn="late"))
+        self.assertFalse((await jobs(origin))["jobs"])
+
+    async def test_stop_all_targets_only_matching_live_threads(self):
+        from maple.native_user_sessions import SlackConversation
+        worker = AsyncMock()
+        live = SimpleNamespace(principal=OWNER, delivery=SimpleNamespace(worker=worker),
+                               turns={"active": {}}, session="session", submitting=set())
+        target = SimpleNamespace(live_threads={
+            ("U1", SlackConversation(self.request.channel_id, "125.000002")): dict(turn=live),
+            ("U2", SlackConversation(self.request.channel_id, "125.000003")): dict(turn=live),
+            ("U1", SlackConversation("D2", "125.000004")): dict(turn=live),
+            ("U1", SlackConversation(self.request.channel_id, "125.000005")):
+                dict(turn=live, job={"payload": {"plugin": "maple-syrup"}})})
+        result = await ThreadTurn.stop_pending(target, self.log, "stop")
+        self.assertEqual(result["stop_requested"], 1)
+        worker.direct_turn.assert_awaited_once()
+        self.assertEqual(worker.direct_turn.await_args.kwargs, dict(thread="session", turn="active"))
 
     async def test_follow_up_confirmation_once_on_callback_replay(self):
         await self.message("Keep looking for a spot and let me know when you'll check again.")

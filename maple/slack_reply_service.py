@@ -1,6 +1,7 @@
 """Compose the shared Slack service from existing trusted transports."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from .slack_file_reply import SlackFileReply
 from .slack_reaction import SlackReaction
@@ -36,6 +37,18 @@ def build_reply_service(client, receipts, inbox, outbox, audit, rules_loader, ch
                            session_ledger=session_ledger, event_collector=WorkerEventCollector(inbox, events, audit))
     service.composer = Path(composer_socket)
     service.sandbox_uid = worker_peer_uid
+    replies = reply_senders(audit, rules_loader, checkbox, outbox, team_id, bot_token,
+                            reply_endpoint, allow_loopback_fixture)
+    service.sender, service.file_sender = replies.sender, replies.file_sender
+    service.reactions = SlackReaction(audit, rules_loader, checkbox, team_id=team_id,
+                                     token=bot_token, reply_endpoint=reply_endpoint,
+                                     allow_loopback_fixture=allow_loopback_fixture, lifecycle=reaction_lifecycle)
+    return service
+
+
+def reply_senders(audit, rules_loader, checkbox, outbox, team_id, bot_token,
+                  reply_endpoint, allow_loopback_fixture):
+    service = SimpleNamespace()
     service.sender = SlackReply(audit, rules_loader, checkbox, team_id=team_id, token=bot_token,
                                 endpoint=reply_endpoint, allow_loopback_fixture=allow_loopback_fixture,
                                 rate_limiter=outbox)
@@ -43,7 +56,4 @@ def build_reply_service(client, receipts, inbox, outbox, audit, rules_loader, ch
     endpoints = dict(api_origin=origin, upload_origin=origin, fixture=True) if allow_loopback_fixture else {}
     service.file_sender = SlackFileReply(audit, rules_loader, checkbox, team_id=team_id,
                                          token=bot_token, outbox=outbox, **endpoints)
-    service.reactions = SlackReaction(audit, rules_loader, checkbox, team_id=team_id,
-                                     token=bot_token, reply_endpoint=reply_endpoint,
-                                     allow_loopback_fixture=allow_loopback_fixture, lifecycle=reaction_lifecycle)
     return service

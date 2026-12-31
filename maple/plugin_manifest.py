@@ -18,32 +18,49 @@ def _valid_metadata(plugin):
         isinstance(plugin[field],str) for field in ('add_on','description'))
 
 
+def valid_package_metadata(plugin):
+    return isinstance(plugin,dict) and set(plugin)==_FIELDS and _valid_metadata(plugin)
+
+
 def load_plugin_manifest(path):
     """Read one complete catalog supplied by the deployment operator."""
-    plugins=json.loads(Path(path).read_text(encoding='utf-8'))
+    return plugin_metadata(Path(path).read_bytes())
+
+
+def plugin_metadata(raw):
+    """Only descriptive fields can travel with a plugin into a chat profile."""
+    plugins=json.loads(raw)
     if isinstance(plugins, list):
         for plugin in plugins:
             if isinstance(plugin,dict):
                 plugin.pop('tools',None)
+                plugin.pop('status_model',None)
                 plugin.pop('worker_model',None)  # Routing stays on the host.
                 plugin.pop('schedules',None)  # Only InkBox installs background tasks.
-    if (not isinstance(plugins,list) or any(not isinstance(plugin,dict) or set(plugin)!=_FIELDS
-            or not _valid_metadata(plugin) for plugin in plugins)):
+    if not isinstance(plugins,list) or not all(map(valid_package_metadata, plugins)):
         raise ValueError('Plugin manifest entries require an ID, name, add-on and description')
     if len({plugin['id'] for plugin in plugins})!=len(plugins):
         raise ValueError('Plugin manifest IDs must be unique')
     return plugins
 
 
-def worker_models(enabled, path=Path(__file__).resolve().parents[1] / "config/plugin-manifest.json"):
+def package_metadata(raw, name):
+    """Bind a module to its own entry, never a sibling's description or routes."""
+    for item in plugin_metadata(raw):
+        if item["id"] == name:
+            return item
+    raise ValueError("No metadata for the selected plugin")
+
+
+def worker_models(enabled, path=Path(__file__).resolve().parents[1] / "config/plugin-manifest.json", *, field="worker_model"):
     """Resolve only operator-pinned models for plugins active in this profile."""
     if not enabled:
         return {}
     from .tui import codex_model_options
     models = {}
     for plugin in json.loads(Path(path).read_bytes()):
-        if plugin["id"] in enabled and "worker_model" in plugin:
-            model = plugin["worker_model"]
+        if plugin["id"] in enabled and field in plugin:
+            model = plugin[field]
             if not codex_model_options(model, None):
                 raise ValueError("Expected a plugin worker model")
             models[plugin["id"]] = model

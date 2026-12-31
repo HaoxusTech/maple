@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from .scheduled_actions import scheduled_send, timing
+
 from .audit_latch import AuditLatch
 from .mediation import EffectNotApplied, EffectUncertain, Mediator, ReviewUnavailable
 from .slack_ingress import SlackRequest, control_operation, identifier
@@ -211,6 +213,8 @@ class _ReplyExecutor:
                       method='POST',content_type='application/json',raw_base64=_b64(payload))
         async with aiohttp.ClientSession(trust_env=False,auto_decompress=False,
                                          timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)) as session:
+            if scheduled_send.get() is not None:
+                timing("http_post", sequence=scheduled_send.get())
             async with session.post(self.endpoint,data=payload,
                     headers={'Authorization':'Bearer '+self.token,'Content-Type':'application/json',
                              'Accept-Encoding':'identity'},allow_redirects=False) as response:

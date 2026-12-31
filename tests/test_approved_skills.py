@@ -132,6 +132,19 @@ class ApprovedSkillsTest(unittest.TestCase):
         self.assertTrue(self.skill.is_symlink())
         self.assertEqual(draft.read_text(),'unreviewed external file')
 
+    def test_catalog_rejects_incomplete_legacy_pins_before_switch(self):
+        from maple.approved_skills import verified_profile_catalog
+        entry = {"approval": {"revision": "a"*40}}
+        with patch("maple.approved_skills._verified_modules", return_value={"example": entry}):
+            for invalid in (None, 0, True, "42"):
+                with self.subTest(repository=invalid), self.assertRaisesRegex(ValueError, "repository ID"):
+                    if invalid is not None:
+                        entry["approval"]["repository_id"] = invalid
+                    verified_profile_catalog("profile", "digest", 1)
+            entry["approval"]["repository_id"] = 42
+            catalog = verified_profile_catalog("profile", "digest", 1)
+            self.assertEqual(catalog["example"]["repository"], 42)
+
     def test_shared_repository_only_exposes_the_selected_package_from_its_approved_tree(self):
         for name in ('pirate','holdings','wrong-name'):
             package=self.repo/'modules'/name

@@ -180,6 +180,7 @@ print(json.dumps(dict(status="partial", count=2, job=job, due=due, zone=zone)))
             factory=SimpleNamespace(initial_modules_for=AsyncMock(return_value=[module]),
                                     optional_plugin_for=AsyncMock(return_value=Profiles(frozenset(), {frozenset():"base", frozenset([module]):"plus"}))))
         await plugin_jobs.restore(service)
+        service.identity.resolve_chat.assert_not_awaited()
         self.assertFalse((await jobs(self.log))["jobs"])
         await self.log.append("plugin_choice", module, dict(enabled=True))
         await asyncio.gather(plugin_jobs.restore(service), plugin_jobs.restore(service))
@@ -199,7 +200,9 @@ print(json.dumps(dict(status="partial", count=2, job=job, due=due, zone=zone)))
         self.assertEqual(turn.forward.await_args.args[2]["task"], task["task"])
         await turn.process(self.request, observation="end", occurrence=turn.occurrences["test"],
                            outcome={"answer":{"text":"Done."}})
+        service.identity.resolve_chat.reset_mock()
         await plugin_jobs.restore(service)
+        service.identity.resolve_chat.assert_not_awaited()
         later, = (await jobs(self.log))["jobs"]
         self.assertGreater(later["due"], pending["due"])
         await steer_job(self.log, dict(job=later["job"], cancel=True))
@@ -234,6 +237,17 @@ print(json.dumps(dict(status="partial", count=2, job=job, due=due, zone=zone)))
         self.assertEqual(result["status"], "requested")
         await restarted.recover()
         self.assertEqual((await restarted.control("upgrade-check", "-"))["event"], self.request.event_id)
+
+    async def test_upgrade_waits_only_while_delivery_can_still_retry(self):
+        service = await release_fixture(self, self.secret.parent, SimpleNamespace())
+        event = self.request.event_id
+        for _ in range(4):
+            self.assertFalse(await service.idle())
+            await self.store.uncertain(event, await self.store.begin(event))
+        self.assertTrue(await service.idle())
+        self.assertIn(event, [key for key, _ in await self.store.pending()])
+        await self.message("What about tomorrow?")
+        self.assertFalse(await service.idle())
 
     async def test_owner_only_cancel_busy_verify_and_notify_once(self):
         sender = SimpleNamespace(post=AsyncMock(return_value=dict(delivered=True, thread="confirmed", fidelity="exact")))

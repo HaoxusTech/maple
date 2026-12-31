@@ -16,7 +16,7 @@ from maple.agent import ControlRefused
 from maple.checkbox_service import _lease, _save_marker
 from maple.slack_coordination import SlackCoordinator
 from maple.slack_pause_control import SlackPauseControl, request
-from maple.slack_shared_delivery import SharedSlackDelivery
+from maple.slack_shared_delivery import SharedSlackDelivery, next_poll
 
 
 class Writer:
@@ -28,16 +28,47 @@ class Writer:
 
 class Receipts:
     team_id='T1'; bot_id='B1'; user_id=None; failed=False
-    def __init__(self): self.paused=False
+    def __init__(self): self.paused=False; self.schedule_changed=asyncio.Event()
     def scope(self,**_kwargs): pass
     async def pending(self, *, max_attempts=None): return []
+    async def pending_pages(self, **options):
+        yield await self.pending(**options)
     async def resume_page(self,**_kwargs): return []
     async def delivery_paused(self): return self.paused
     async def set_delivery_paused(self,value): self.paused=value
 
 
+class ScheduleClockTest(unittest.TestCase):
+    def test_poll_slots_stay_aligned_across_slow_queries_and_minute_rollover(self):
+        for slot in (9, 19, 29, 39, 49, 59, 69):
+            self.assertEqual(next_poll(slot - 0.001), slot)
+            self.assertEqual(next_poll(slot), slot + 10)
+            self.assertEqual(next_poll(slot + 2.5), slot + 10)
+
+
 class SharedDeliveryControlTest(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_and_timer_share_one_reply_lease_until_both_exit(self):
+        from unittest.mock import AsyncMock, patch
+        from weakref import WeakValueDictionary
+        from maple.shared_user_runtime import SharedUserRuntimeFactory
+
+        factory = SimpleNamespace(_reply_locks=WeakValueDictionary(), _outboxes={},
+            reply_secret=None, audit=None, team_id='T1', bot_id='B1', allow_loopback_fixture=True)
+        box = AsyncMock()
+        with patch('maple.shared_user_runtime.PostgresSlackReplyOutbox.open', return_value=box) as opened:
+            chat = SharedUserRuntimeFactory.reply_outbox(factory, 'owner', 'thread')
+            timer = SharedUserRuntimeFactory.reply_outbox(factory, 'owner', 'thread')
+            async with chat:
+                self.assertIs(await timer.__aenter__(), box)
+            box.close.assert_not_awaited()
+            await timer.__aexit__(None, None, None)
+            opened.assert_awaited_once()
+            box.close.assert_awaited_once()
+            self.assertFalse(factory._outboxes)
+
     def make_delivery(self):
+        from unittest.mock import patch
+        self.enterContext(patch("maple.slack_shared_delivery.task_queue.claim", return_value=None))
         writer=Writer(); audit=AuditLatch(writer); receipts=Receipts()
         async def resolve(_request): pass
         async def native(*_args,**_kwargs): pass

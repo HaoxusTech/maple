@@ -55,22 +55,27 @@ class RemoteLog:
         return await self.request("effect", key)
 
     async def finish(self, key, result):
-        await self.request("finish", key, result)
+        feedback = await self.request("finish", key, result)
+        if feedback:
+            if "error" in feedback:
+                result.clear()
+            result.update(feedback)
 
 
-async def run_turn(path, uid, event, log, effect):
+async def run_turn(path, uid, event, log, effect, *, relay=None):
     """InkBox binds each external action to the original request and its reservation."""
     from .action_session import conversation_actions
     from jsonschema import Draft202012Validator
 
     definitions = conversation_actions(event.get("plugin_access"), event.get("releases", False),
+                                     outgoing=event.get("outgoing", False),
                                      web=event.get("web", False), images=event.get("images", False),
-                                     live_view=event.get("live_view", False))
+                                     live_view=event.get("live_view", False), source="running_build" in event)
     effects = set()
     reader, writer = await asyncio.open_unix_connection(path)
     try:
         verify_peer(writer, uid)
-        await send(writer, [event, log.remaining])
+        await send(writer, [event, log.remaining] if relay is None else [event, log.remaining, relay])
         for _ in range(4 * LIMIT + 1):
             frame = await receive(reader)
             match frame:
@@ -98,8 +103,12 @@ async def run_turn(path, uid, event, log, effect):
                         # Only a completed transfer supplies a body. A 200
                         # header alone can precede an interrupted download.
                         receipt["applied"] = "body" in result
+                    if name == "inspect_maple":
+                        receipt = {k: v for k, v in result.items() if k != "excerpts"}
                     await log.finish(key, receipt)
                 case ["finish", str() as key, dict() as report]:
+                    if log.active.get(key, {}).get("name") == "read_skill":
+                        report = {"read": "instructions" in report}
                     result = None if key in effects else await log.finish(key, report)
                 case _:
                     raise ValueError("Unexpected turn operation")
@@ -110,36 +119,61 @@ async def run_turn(path, uid, event, log, effect):
         await writer.wait_closed()
 
 
+async def _query(path, uid, event, relay=None):
+    """One read-only request with no access to the action interface."""
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+        verify_peer(writer, uid)
+        await send(writer, [event, 0] if relay is None else [event, 0, relay])
+        return await receive(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 async def check_job(path, uid, job):
-    """Read back a job without a model turn or access to the action interface."""
     async with asyncio.timeout(25):
-        reader, writer = await asyncio.open_unix_connection(path)
-        try:
-            verify_peer(writer, uid)
-            await send(writer, [{"verify_job": job}, 0])
-            result = await receive(reader)
-            if isinstance(result, dict) and result.get("status") in ("verified", "partial", "unverified"):
-                return result
-            return {"status": "unverified"}
-        finally:
-            writer.close()
-            await writer.wait_closed()
+        result = await _query(path, uid, {"verify_job": job})
+        if isinstance(result, dict) and result.get("status") in ("verified", "partial", "unverified"):
+            return result
+        return {"status": "unverified"}
 
 
-async def serve(path, uid, gid, model, plugins, records):
+async def view_label(path, uid, source, model, brief, original, *, relay=None):
+    async with asyncio.timeout(8):
+        label = await _query(path, uid, {"view_label": [source, model, brief, original]}, relay)
+        if isinstance(label, str) and 0 < len(label) <= 180:
+            return " ".join(label.split())
+
+
+async def serve(path, uid, gid, model, plugins, records, *, route_model=None):
     from .conversation import converse
 
     async def connected(reader, writer):
         try:
             verify_peer(writer, uid)
-            event, remaining = await receive(reader)
+            frame = await receive(reader)
+            event, remaining = frame[:2]
+            # Only InkBox supplies the route. Never consult the user's message.
             if "verify_job" in event:
                 await send(writer, await records.verify(**event["verify_job"]))
+                return
+            if route_model is None:
+                if len(frame) != 2:
+                    raise ValueError("Unexpected chat relay")
+                selected = model
+            else:
+                if len(frame) != 3:
+                    raise ValueError("Missing chat relay")
+                selected = route_model(frame[2])
+            if "view_label" in event:
+                async with asyncio.timeout(8):
+                    await send(writer, await selected.view_label(*event["view_label"]))
                 return
             result = "done"
             try:
                 async with asyncio.timeout(180):
-                    await converse(event, RemoteLog(reader, writer, remaining), model,
+                    await converse(event, RemoteLog(reader, writer, remaining), selected,
                                    home=Path.home(), plugins=plugins, records=records)
             except* SubscriptionLimit:
                 # MCP task groups can wrap the exception. Never forward provider text.

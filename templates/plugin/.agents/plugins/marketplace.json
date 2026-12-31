@@ -1,0 +1,17 @@
+{
+  "name": "studio-hours",
+  "plugins": [
+    {
+      "name": "studio-hours",
+      "source": {
+        "source": "local",
+        "path": "./modules/studio-hours"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -169,6 +169,9 @@ async def run(args, stop):
     bot_token=read_token(args.bot_token_file,'xoxb-')
     model_token=read_secret(args.model_token_file) if args.model_token_file else None
     fixture=args.allow_loopback_fixture
+    queue_id = os.environ.get("MAPLE_SLACK_QUEUE_ID")
+    if not fixture and not queue_id:
+        raise ValueError("Set MAPLE_SLACK_QUEUE_ID from the intended Slack receipt database before connecting")
     github_config=_github_configuration(args)
     local_git_config=_local_git_configuration(args)
     if local_git_config is not None:
@@ -201,8 +204,22 @@ async def run(args, stop):
         raise ValueError('Additional skill repositories require the shared GitHub executor')
     async with AsyncExitStack() as stack:
         audit_client=CheckBoxAuditClient(args.audit_socket,peer_uid=args.checkbox_uid)
-        outbox=await PostgresAuditOutbox.open(args.database_secret_file,audit_client,
-                                             allow_insecure_loopback_fixture=fixture)
+        # A standby waits on the existing exclusive PostgreSQL owner lock.
+        # It must not open Slack or any shared listener while another owner is live.
+        while not stop.is_set():
+            try:
+                outbox=await PostgresAuditOutbox.open(args.database_secret_file,audit_client,
+                                                     allow_insecure_loopback_fixture=fixture)
+                break
+            except BlockingIOError:
+                if fixture:
+                    raise
+                try:
+                    await asyncio.wait_for(stop.wait(), 5)
+                except TimeoutError:
+                    pass
+        else:
+            return
         stack.push_async_callback(outbox.close)
         await outbox.flush()
         audit=AuditLatch(outbox)
@@ -210,9 +227,14 @@ async def run(args, stop):
             allow_insecure_loopback_fixture=fixture,thread_scoped=thread_scoped)
         stack.push_async_callback(sessions.close)
         receipts=await PostgresSlackReceipts.open(args.database_secret_file,team_id=args.team_id,bot_id=args.bot_id,
-            principal=args.receipt_owner,allow_insecure_loopback_fixture=fixture,
+            principal=args.receipt_owner,allow_insecure_loopback_fixture=fixture,queue_id=queue_id,
             thread_scoped=thread_scoped)
         stack.push_async_callback(receipts.close)
+        if not fixture:
+            from maple.task_queue import replay_audit
+            while await replay_audit(receipts, audit) == 100:
+                if stop.is_set():
+                    return
         checkbox=CheckBoxClient(args.checkbox_socket,audit,peer_uid=args.checkbox_uid)
         github,rules,skills,extra_repositories=_github_repositories(audit,checkbox,github_config,
             proposal_rules,skills_config,origin=getattr(args,'github_origin','https://api.github.com'),fixture=fixture,
@@ -240,6 +262,8 @@ async def run(args, stop):
             approved_skills_uid=getattr(args,'approved_skills_uid',None),
             approved_skill_profiles=json.loads(Path(args.approved_skill_profiles).read_bytes())
             if getattr(args,'approved_skill_profiles',None) is not None else None)
+        from maple.deployed_source import running_source
+        source = None if fixture else await running_source(host)
         # Disable environment-selected SDK proxies before any connection.
         web=AsyncWebClient(token=bot_token,proxy='http://127.0.0.1:9')
         client=SocketModeClient(app_token=app_token,web_client=web,proxy='http://127.0.0.1:9')
@@ -306,6 +330,7 @@ async def run(args, stop):
             installed_modules=installed, plugin_manifest=schedules(),
             chat_limit=getattr(args,'maple_workers',DEFAULT_MW),
             remove_conversation_volume=host.remove_conversation_volume)
+        delivery.source = source
         stack.push_async_callback(delivery.close)
         delivery.saved = await saved_completions(receipts)
         coordinator=SlackCoordinator(intake,delivery,audit)

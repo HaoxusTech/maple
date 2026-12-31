@@ -1,5 +1,6 @@
 """Exercise PostgreSQL Slack receipts against disposable loopback databases."""
 
+from contextlib import nullcontext
 from followup_fixture import confirm_followup
 
 import asyncio
@@ -75,11 +76,15 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         self.owner=await asyncpg.connect(admin_uri,database=self.database)
         migration=(Path(__file__).resolve().parents[1]/'config'/'slack-receipts-postgres.sql').read_text()
         await self.owner.execute(migration)
+        config = Path(__file__).resolve().parents[1]/'config'
+        await self.owner.execute((config/'task-queue-postgres.sql').read_text())
+        grants = (config/'task-queue-grants-postgres.sql').read_text()
+        await self.owner.execute(grants.replace(':"inkbox_role"', f'"{self.role}"'))
         await self.owner.execute((Path(__file__).resolve().parents[1]/'config'/'action-log-postgres.sql').read_text())
         await self.owner.execute(f'''
             GRANT USAGE ON SCHEMA maple_slack_receipts TO "{self.role}";
             GRANT SELECT,INSERT ON ALL TABLES IN SCHEMA maple_slack_receipts TO "{self.role}";
-            GRANT UPDATE(state,attempt) ON maple_slack_receipts.requests TO "{self.role}";
+            GRANT UPDATE(state,attempt,lease_until,failure_due) ON maple_slack_receipts.requests TO "{self.role}";
             GRANT UPDATE(refused) ON maple_slack_receipts.native_queue_inputs TO "{self.role}";
             GRANT UPDATE(state,attempt) ON maple_slack_receipts.interactions TO "{self.role}";
             GRANT UPDATE(state,attempt,retry_after_ns,outcome) ON maple_slack_receipts.control_reply_delivery TO "{self.role}";
@@ -331,6 +336,7 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             composer=Path(__file__),sandbox_uid=os.getuid(),reactions=AsyncMock())
         turn = ThreadTurn(service,None,None,None,zone='America/Toronto')
         turn.deliver = AsyncMock(return_value={'fidelity':'exact','text':'Checking now.'})
+        turn.started = True  # A live session still handles a direct continuation.
         turn.forward = AsyncMock(side_effect=[{'accepted':False}, {'accepted':True,'turn':'abc'}])
 
         async def setup(path,uid,event,log,effect):
@@ -814,6 +820,14 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             log = ActionLog(scope,req,principal,audit)
             await log.history()
             self.assertEqual(log.remaining,8)
+            self.assertEqual((await log.kanban())[0]['status'],'waiting')
+            turn.forward.assert_not_awaited()
+            from maple import task_queue
+            attempt = await self.store.begin(req.event_id)
+            await self.store.confirm(req.event_id,attempt)
+            job = await task_queue.claim(self.store,capacity=1)
+            self.assertEqual(await turn.run_claimed(req,job),'running')
+            await log.append("forwarded",job["key"],{"accepted":True,"turn":"t1"})
             self.assertEqual((await log.kanban())[0]['status'],'working')
             await turn.process(req,outcome={'turn':{'turn_id':'t1','status':'completed'},
                                             'answer':{'text':'Later'}},observation='finished')
@@ -911,7 +925,9 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             rows.append(dict(sequence=i+1, source=f'event:Ev{i}', principal='owner@example.org',
                              raw_frame=json.dumps(raw).encode(),
                              payload={'action':'delegate' if i < 6 else 'say'}))
-        host.due = rows
+        host.due = rows[:-1]
+        rows[-1]["person"] = "U1"
+        rows[-1]["payload"]["due"] = "2020-01-01T00:00:00+00:00"
         started = asyncio.Queue()
         finish = [asyncio.Event() for _ in rows]
 
@@ -922,10 +938,12 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             started.put_nowait(index)
             await finish[index].wait()
 
-        with patch.object(ThreadTurn,'scheduled',scheduled):
+        from maple.thread_turn import ScheduledDelivery
+        with patch.object(ScheduledDelivery,'scheduled',scheduled):
             try:
+                host._arm(rows[-1])
                 await host.deliver_next()
-                self.assertEqual(len(host.users),6)  # Five workers and a fixed delivery.
+                self.assertEqual(len(host.users),5)  # Only calculations start runtimes.
                 running = {await asyncio.wait_for(started.get(),3) for _ in range(6)}
                 self.assertEqual(running,{0,1,2,3,4,6})
                 await host.deliver_next()
@@ -1066,27 +1084,85 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             return {'delivered':True}
 
         factory.release = AsyncMock()
+        from maple.thread_turn import ScheduledDelivery
+        factory.fixed_sender = lambda scope: nullcontext(None)
         host = SharedSlackDelivery(self.store,audit,identity,sessions,factory,team_id='T1',bot_id='B1',chat_limit=1)
         host.set_wake(lambda: None)
         self.addAsyncCleanup(host.close)
-        with patch.object(ThreadTurn,'process',slow_reply), patch.object(ThreadTurn,'deliver',capture):
+        with patch.object(ThreadTurn,'process',slow_reply), patch.object(ScheduledDelivery,'deliver',capture):
             await host.deliver_next()
             entry, = host.users.values()
             try:
                 deadline = await asyncio.wait_for(ready_timer,5)
                 due = await due_actions(self.store,deadline)
                 self.assertEqual(len(due),1)
-                with patch('maple.thread_turn.datetime') as clock:
-                    clock.now.return_value = deadline
-                    for _ in range(2):
-                        host.due = due
-                        await host.deliver_next()
-                        await asyncio.wait_for(entry['fixed'],5)
+                for _ in range(2):
+                    host._arm(due[0])
+                    await asyncio.wait_for(host._timers[due[0]['sequence']],5)
                 self.assertFalse(entry['task'].done())
                 self.assertEqual(sent,[('123.45','Stretch.')])
             finally:
                 release.set()
                 await entry['task']
+
+    async def test_inkbox_lookahead_handles_late_registration_and_cancellation(self):
+        from datetime import datetime, timezone, timedelta
+        from maple.action_log import ActionLog
+        from maple.scheduled_actions import due_actions, steer_job
+
+        raw = frame("Remind me to stretch in a minute.")
+        await self.store.ingest(raw, team_id="T1", bot_id="B1")
+        scope = self.store.scope(principal="owner@example.org", user_id="U1")
+        log = ActionLog(scope, extract(raw, team_id="T1", bot_id="B1"), scope.principal, Audit())
+        host, sender = self.shared_host(AuditLatch(Audit()))
+        host.set_wake(lambda: None)
+        poller = asyncio.create_task(host._wake_schedules())
+        try:
+            await asyncio.sleep(.05)
+            due = datetime.now(timezone.utc) + timedelta(seconds=1)
+            for content in ("Stretch.", "Take a walk."):
+                await log.append("schedule", content, dict(action="say", zone="UTC",
+                    due=due.isoformat(), args={"content": content}))
+            async with asyncio.timeout(3):
+                while len(host._timers) != 2:
+                    await asyncio.sleep(.01)
+            sender.post.assert_not_awaited()
+            first, second = await due_actions(self.store, due)
+            host._arm(first)
+            self.assertEqual(len(host._timers), 2)
+            self.assertTrue((await steer_job(log, dict(job=second["sequence"], cancel=True)))["applied"])
+            await asyncio.wait_for(asyncio.gather(*host._timers.values()), 3)
+            sender.post.assert_awaited_once()
+            self.assertEqual(sender.post.await_args.kwargs["text"], "Stretch.")
+            host.native_sessions.reserve_conversation.assert_not_awaited()
+            self.assertFalse(await due_actions(self.store, due))
+        finally:
+            poller.cancel()
+            await asyncio.gather(poller, return_exceptions=True)
+
+    async def test_paused_timer_stays_pending_until_the_owner_resumes(self):
+        from datetime import datetime, timezone
+        from maple.action_log import ActionLog
+        from maple.scheduled_actions import due_actions
+
+        raw = frame("Remind me to take a break.")
+        await self.store.ingest(raw, team_id="T1", bot_id="B1")
+        scope = self.store.scope(principal="owner@example.org", user_id="U1")
+        log = ActionLog(scope, extract(raw, team_id="T1", bot_id="B1"), scope.principal, Audit())
+        host, sender = self.shared_host(AuditLatch(Audit()))
+        now = datetime.now(timezone.utc)
+        await log.append("schedule", "break", dict(action="say", zone="UTC",
+            due=now.isoformat(), args={"content": "Take a break."}))
+        job, = await due_actions(self.store, now)
+        for owner in (scope, self.store):
+            await owner.set_delivery_paused(True)
+            await host._dispatch_at(job)
+            sender.post.assert_not_awaited()
+            self.assertEqual(await due_actions(self.store, now), [job])
+            await owner.set_delivery_paused(False)
+        await host._dispatch_at(job)
+        sender.post.assert_awaited_once()
+        self.assertFalse(await due_actions(self.store, now))
 
     async def test_due_page_can_pass_a_busy_thread(self):
         from datetime import datetime, timezone
@@ -1729,8 +1805,11 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
 
             with ExitStack() as clocks, patch.object(ThreadTurn,'deliver',post):
                 if case != 'R13.now':
+                    clocks.enter_context(patch('maple.slack_shared_delivery.time')).time.return_value = due.timestamp()
                     for module in ('maple.thread_turn', 'maple.slack_shared_delivery'):
                         clocks.enter_context(patch(module + '.datetime')).now.return_value = due
+                    from maple import slack_shared_delivery
+                    slack_shared_delivery.datetime.fromisoformat = datetime.fromisoformat
                 wake.clear()
                 timer = asyncio.create_task(host._wake_schedules())
                 try:
@@ -1766,12 +1845,12 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         host.scheduled_active.add('delegate')
         await log.append('schedule','fixed',dict(action='say',args={'content':'Bring the music.'},
                                                 due=now.isoformat()))
-        host.due = await due_actions(self.store,now)
+        from maple.thread_turn import ScheduledDelivery
+        factory.fixed_sender = lambda scope: nullcontext(service)
+        fixed, = await due_actions(self.store,now)
         prior = len(received)
-        with patch.object(ThreadTurn,'deliver',post):
-            await host.deliver_next()
-            entry, = host.users.values()
-            await asyncio.wait_for(entry['task'],10)
+        with patch.object(ScheduledDelivery,'deliver',post):
+            await host._dispatch_at(fixed)
         self.assertEqual(replies[-1],'Bring the music.')
         self.assertEqual(len(received),prior)
         self.assertFalse(await due_actions(self.store,now))
@@ -2292,6 +2371,62 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bob.known_message_ids('event:EvB',candidates),{'u-0001'})
         with self.assertRaises(ReceiptConflict): await bob.message_id('event:EvC')
 
+    async def test_blocked_first_page_admits_the_next_account(self):
+        from maple.native_user_sessions import SlackConversation
+        host, sender = self.shared_host(AuditLatch(Audit()))
+        host.blocked.add(("U1", SlackConversation("D1", "123.45")))
+        for i in range(100):
+            await self.store.ingest(frame("What time are we meeting?", f"E{i}", f"Ev{i}"),
+                                    team_id="T1", bot_id="B1")
+        raw = json.loads(frame("Can we meet at six instead?", "EA", "EvA"))
+        raw["payload"]["event"].update(user="U2", channel="D2")
+        await self.store.ingest(json.dumps(raw).encode(), team_id="T1", bot_id="B1")
+        await self.drain_chat(host)
+        sender.post.assert_awaited_once()
+        self.assertEqual((await self.store.retained_request("event:EvA"))["state"], "confirmed")
+        self.assertEqual(len(await self.store.pending()), 100)
+        self.assertFalse(host.users)
+
+    async def test_burst_limits_timers_and_preserves_fixed_delivery(self):
+        from maple.action_log import ActionLog
+        from maple.scheduled_actions import PAGE_SIZE, due_actions
+        host, _ = self.shared_host(AuditLatch(Audit()))
+        host.set_wake(lambda: None)
+        req = await self.store.ingest(frame("Remind me to pick up my keys."), team_id="T1", bot_id="B1")
+        scope = self.store.scope(principal="owner@example.org", user_id="U1")
+        log = ActionLog(scope, req, "owner@example.org", Audit())
+        from datetime import datetime, timezone, timedelta
+        due = datetime.now(timezone.utc) + timedelta(seconds=60)
+        for i in range(PAGE_SIZE+1):
+            await log.append("schedule",str(i), dict(due=due.isoformat(), action="delegate"))
+        await log.append("schedule","keys",dict(due=due.isoformat(), action="say"))
+        fixed = await due_actions(self.store, due, fixed=True)
+        self.assertEqual([r["payload"]["action"] for r in fixed], ["say"])
+        self.assertEqual(len(await due_actions(self.store, due, fixed=False)), PAGE_SIZE)
+        for seq in range(10000):
+            host._arm(dict(sequence=seq, payload={"due":due.isoformat(),"action":"say"}))
+        self.assertLessEqual(len(host._timers), 2 * PAGE_SIZE)
+        self.assertGreater(len(host._timers), 0)
+
+    async def test_paused_backlog_does_not_hide_another_owners_reminder(self):
+        from datetime import datetime, timezone
+        from maple.action_log import ActionLog
+        from maple.scheduled_actions import PAGE_SIZE, due_actions
+        due = datetime.now(timezone.utc)
+        for user, email, count in (("U1", "owner@example.org", PAGE_SIZE), ("U2", "bob@example.org", 1)):
+            raw = json.loads(frame("Remind me to call home.", "E"+user, "Ev"+user))
+            raw["payload"]["event"].update(user=user, channel="D"+user[1:])
+            req = await self.store.ingest(json.dumps(raw).encode(), team_id="T1", bot_id="B1")
+            scope = self.store.scope(principal=email, user_id=user)
+            log = ActionLog(scope, req, email, Audit())
+            for i in range(count):
+                await log.append("schedule", str(i), dict(due=due.isoformat(), action="say"))
+        alice = self.store.scope(principal="owner@example.org", user_id="U1")
+        await alice.set_delivery_paused(True)
+        self.assertEqual([r["person"] for r in await due_actions(self.store, due, fixed=True)], ["U2"])
+        await alice.set_delivery_paused(False)
+        self.assertEqual(len(await due_actions(self.store, due, fixed=True)), PAGE_SIZE)
+
     async def test_scoped_receipts_share_ids_and_refuse_other_users(self):
         alice=self.store.scope(principal='owner@example.org',user_id='U1')
         bob=self.store.scope(principal='Bob@EXAMPLE.org',user_id='U2')
@@ -2305,7 +2440,8 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             await self.store.ingest(json.dumps(raw).encode(),team_id='T1',bot_id='B1')
         await self.store.ingest(frame('alice','EA','EvA'),team_id='T1',bot_id='B1')
         self.assertEqual([event for event,_ in await alice.pending()],['event:EvA'])
-        self.assertEqual(len(await bob.pending()),105)
+        self.assertEqual(len(await bob.pending()),100)
+        self.assertEqual(len([row async for row in bob.pending_user_chat()]),105)
         page=await alice.received_page(limit=1)
         self.assertEqual([item[1] for item in page],['event:EvA'])
         self.assertEqual(await alice.message_id('event:EvA'),'u-0001')
@@ -2389,7 +2525,7 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         await self.store.ingest(json.dumps(duplicate).encode(),team_id='T1',bot_id='B1')
         self.assertEqual(await bob.message_id('event:Ev0'),'u-0001')
         self.assertEqual(await bob.message_id('event:Ev1'),'u-0002')
-        self.assertEqual(len(await bob.pending()),104)
+        self.assertEqual(len([row async for row in bob.pending_user_chat()]),104)
         self.assertEqual([row[0] for row in await bob.bindings('same-turn',principal='bob@example.org')],['event:Ev0'])
 
     async def test_question_retirement_verifies_the_owner_on_shared_receipts(self):
@@ -2486,6 +2622,7 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         factory.release = AsyncMock()
         host = SharedSlackDelivery(self.store, audit, identity, sessions, factory, team_id='T1', bot_id='B1', **limits)
         self.addAsyncCleanup(host.close)
+        factory.fixed_sender = lambda scope: nullcontext(SimpleNamespace(sender=sender))
         return host, sender
 
     async def drain_chat(self, host):
@@ -2502,6 +2639,60 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
             await host.deliver_next()
             await asyncio.wait_for(asyncio.gather(*(entry['task'] for entry in host.users.values())),5)
         return inputs
+
+    async def test_queued_confirmation_outlives_chat_runtime_and_dispatches_once(self):
+        from unittest.mock import AsyncMock, patch
+        audit = AuditLatch(Audit())
+        host, sender = self.shared_host(audit, chat_limit=1, worker_limit=1)
+        host.set_wake(lambda: None)
+        factory = host.factory
+        worker = AsyncMock()
+        worker.path = __file__
+        worker.session_identity.return_value = "session"
+        worker.send.return_value = {"turnId":"t1"}
+        inbox = AsyncMock()
+        inbox.pending.return_value = [dict(id="end", event={
+            "turn_id":"t1", "type":"turn/completed", "status":"completed"})]
+
+        async def runtime(**options):
+            rt = await factory(**options)
+            rt.slack.event_collector = SimpleNamespace(inbox=inbox)
+            delivery = rt.slack.coordinator.delivery
+            delivery.worker = worker
+            delivery.session_ledger = AsyncMock()
+            delivery.native_sessions = AsyncMock()
+            return rt
+        runtime.release = factory.release
+        host.factory = runtime
+        req = await self.store.ingest(frame("Can you check when I last paid for the room?"),
+                                      team_id="T1", bot_id="B1")
+
+        async def action(path, uid, event, log, effect):
+            if event["worker"]:
+                await effect("answer","say",dict(silent=True))
+                return
+            args = dict(task=req.text, effort="low", confirmation="I’ll check.")
+            await log.reserve(dict(call_id="payment",name="delegate",arguments=json.dumps(args)))
+            result = await effect("payment","delegate",args)
+            await log.finish("payment", result)
+
+        async def pump():
+            await host.deliver_next()
+            await asyncio.wait_for(asyncio.gather(*(v["task"] for v in host.users.values())), 5)
+
+        with patch("maple.thread_turn.run_turn", action):
+            async with host.worker_slots:
+                await pump()
+                worker.send.assert_not_awaited()
+                self.assertFalse(host.users)
+                self.assertEqual(await self.owner.fetchval("SELECT attempt FROM maple_task_queue.tasks"), 0)
+                sender.post.assert_awaited_once()
+            await pump()
+            await pump()
+        worker.send.assert_awaited_once()
+        self.assertEqual(json.loads(worker.send.await_args.args[0])["original_message"], req.text)
+        self.assertEqual(await self.owner.fetchval("SELECT state FROM maple_task_queue.tasks"), "done")
+        sender.post.assert_awaited_once()
 
     async def test_waiting_for_coding_capacity_wakes_queued_direct_chat(self):
         from unittest.mock import patch
@@ -2520,8 +2711,12 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         delegated=asyncio.Event()
         async def process(turn,request):
             if request.event_id=='event:Ev0':
+                from maple.action_log import ActionLog
+                from maple import task_queue
+                log = ActionLog(turn.receipts, request, turn.principal, audit)
+                await log.append("user", request.event_id, {"text":request.text})
+                await task_queue.enqueue(log, "compare", "delegate", {"task":request.text})
                 delegated.set()
-                await turn.start_worker()
             else:
                 await turn.deliver(request,'reply','43')
                 direct.set()
@@ -2535,6 +2730,9 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(direct.wait(),3)
                     self.assertEqual(sender.post.await_args.kwargs['request'].event_id,'event:Ev1')
                     self.assertTrue(host.worker_slots.locked())
+                    pending = await self.owner.fetchrow("SELECT state,attempt FROM maple_task_queue.tasks")
+                    self.assertEqual(tuple(pending), ("queued", 0))
+                    self.assertFalse(any(key[1].thread_ts == '123.00' for key in host.users))
                 finally:
                     pump.cancel()
                     await asyncio.gather(pump,return_exceptions=True)
@@ -3317,6 +3515,143 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
         await self.owner.execute(f'GRANT UPDATE(state,attempt,retry_after_ns,outcome) ON maple_slack_receipts.control_reply_delivery TO "{self.role}"')
         self.store=await self._open()
         self.assertEqual(await self.store.control_outcomes(),[])
+
+    async def test_queue_dead_letter_does_not_retry_work_or_duplicate_status(self):
+        from unittest.mock import AsyncMock
+        from maple.request_queue import notify_exhausted, sweep
+        from maple.slack_reaction import SlackReaction, SlackReactionLifecycle
+        reactions = SlackReaction.__new__(SlackReaction)
+        reactions.lifecycle = SlackReactionLifecycle()
+        reactions.audit = Audit()
+        # First failure status is accepted, but removing eyes times out.
+        reactions._apply = AsyncMock(side_effect=[True, TimeoutError(), True, True, True, True])
+        from maple.receipt_storage import SLACK_DELIVERY_ATTEMPTS
+        service = SimpleNamespace(receipts=self.store, team_id="T1", bot_id="B1",
+            pause_status=self.store.delivery_paused, acknowledgements=SimpleNamespace(
+                identity=AsyncMock(return_value="owner@example.org"),
+                reactions=reactions))
+        for event in ("Ev1", "Ev2"):
+            await self.store.ingest(frame("Is my meeting still on?", event=event, envelope=event),
+                                    team_id="T1", bot_id="B1")
+            for n in range(SLACK_DELIVERY_ATTEMPTS):
+                attempt = await self.store.begin("event:"+event, leased=True)
+                if event == "Ev2" and n+1 == SLACK_DELIVERY_ATTEMPTS:
+                    await self.owner.execute("UPDATE maple_slack_receipts.requests SET lease_until=now() "
+                                             "WHERE state='inflight'")
+                    await sweep(self.store.connection)
+                else:
+                    await self.store.uncertain("event:"+event, attempt)
+        self.assertFalse(await self.store.pending(max_attempts=SLACK_DELIVERY_ATTEMPTS))
+        await notify_exhausted(service)
+        await notify_exhausted(service)
+        self.assertEqual(reactions._apply.await_count, 4)
+        retry = reactions._apply.await_args_list[0].kwargs["request"].event_id
+        self.assertEqual(await self.owner.fetchval(
+            "SELECT event_id FROM maple_slack_receipts.requests WHERE failure_due IS NOT NULL"), retry)
+        await self.owner.execute("UPDATE maple_slack_receipts.requests SET failure_due=now() "
+                                 "WHERE failure_due IS NOT NULL")
+        await notify_exhausted(service)
+        calls = [call.kwargs for call in reactions._apply.await_args_list]
+        self.assertEqual([(c["action"], c["name"]) for c in calls],
+                         [("add", "x"), ("remove", "eyes")] * 3)
+        self.assertEqual(calls[-1]["request"].event_id, retry)
+        self.assertFalse(await self.store.pending(max_attempts=SLACK_DELIVERY_ATTEMPTS))
+        self.assertFalse(await self.owner.fetchval(
+            "SELECT count(*) FROM maple_slack_receipts.requests WHERE failure_due IS NOT NULL"))
+
+    async def test_queue_shutdown_recovers_through_chat_delivery(self):
+        from maple.slack_shared_delivery import SharedSlackDelivery
+        from maple.request_queue import maintain
+        raw = frame("Has that happened before?")
+        req = await self.store.ingest(raw, team_id="T1", bot_id="B1")
+        ready = asyncio.Event()
+        async def interrupted(request):
+            ready.set()
+            await asyncio.Event().wait()
+        service = SimpleNamespace(acknowledgements=None, plugin_manifest={}, receipts=self.store, audit=Audit())
+        turn = SimpleNamespace(receipts=self.store, process=interrupted, delivery=SimpleNamespace(lock=asyncio.Lock()))
+        task = asyncio.create_task(SharedSlackDelivery._handle_message(service, turn, req, verified=True))
+        await asyncio.wait_for(ready.wait(), 5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await self.store.close()
+        service.receipts = turn.receipts = self.store = await self._open()
+        await self.owner.execute("UPDATE maple_slack_receipts.requests SET lease_until=now()")
+        wake = asyncio.Event()
+        service._wake = wake.set
+        monitor = asyncio.create_task(maintain(service))
+        try:
+            await asyncio.wait_for(wake.wait(), 5)
+            self.assertEqual(await self.store.pending(), [(req.event_id, raw)])
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+        handled = []
+        async def finish(request):
+            handled.append(request.event_id)
+        turn.process = finish
+        await SharedSlackDelivery._handle_message(service, turn, req, verified=True)
+        self.assertEqual(handled, [req.event_id])
+        self.assertFalse(await self.store.pending())
+
+    async def test_queue_handoff_and_expired_attempt_fencing(self):
+        from maple.request_queue import check_queue, renew, sweep
+        raw = frame("Can you remind me what we talked about yesterday?")
+        await self.store.ingest(raw, team_id="T1", bot_id="B1")
+        key = "event:Ev1"
+        first = await self.store.begin(key, leased=True)
+        queue = await self.owner.fetchval("SELECT queue_id::text FROM maple_slack_receipts.delivery_pause")
+        await self.store.close()
+        with self.assertRaisesRegex(ValueError, "queue mismatch"):
+            await PostgresSlackReceipts.open(self.secret, team_id="T1", bot_id="B1",
+                principal="owner@example.org", allow_insecure_loopback_fixture=True, queue_id=str(uuid.uuid4()))
+        self.store = await self._open()
+        await check_queue(self.store.connection, queue)
+        self.assertEqual(await self.store.pending(), [])
+        self.assertEqual(await sweep(self.owner), [])
+        await self.owner.execute("UPDATE maple_slack_receipts.requests SET lease_until=now()-interval '1 second'")
+        with self.assertRaises(StaleAttempt):
+            await renew(self.store, key, first)
+        self.assertEqual([r["event_id"] for r in await sweep(self.store.connection)], [key])
+        with self.assertRaises(StaleAttempt):
+            await self.store.confirm(key, first, leased=True)
+        self.assertEqual(await self.store.pending(), [(key, raw)])
+        second = await self.store.begin(key, leased=True)
+        with self.assertRaises(StaleAttempt):
+            await renew(self.store, key, first)
+        await renew(self.store, key, second)
+        await self.store.confirm(key, second, leased=True)
+        self.assertFalse(await sweep(self.owner))
+        self.assertFalse(await self.store.pending())
+
+    async def test_queue_concurrent_sweepers_skip_live_and_locked_rows(self):
+        import asyncpg
+        from maple.request_queue import BATCH, sweep
+        await self.store.ingest(frame("Is the library open?"), team_id="T1", bot_id="B1")
+        await self.store.begin("event:Ev1", leased=True)
+        await self.owner.execute("""
+            INSERT INTO maple_slack_receipts.requests
+                (event_id,payload_sha256,first_observation,state,attempt,lease_until)
+            SELECT 'queued-'||i,'fixture',1,'inflight',1, now()-interval '5 seconds'
+            FROM generate_series(1, $1::int) i
+        """, BATCH * 8)
+        clients = []
+        try:
+            for _ in range(8):
+                clients.append(await asyncpg.connect(self.secret.read_text()))
+            async with self.owner.transaction():
+                await self.owner.execute("SELECT sequence FROM maple_slack_receipts.requests "
+                                         "WHERE event_id='queued-1' FOR UPDATE")
+                pages = await asyncio.wait_for(asyncio.gather(*(sweep(c) for c in clients)), 10)
+                ids = [r["event_id"] for page in pages for r in page]
+                self.assertTrue(all(len(page) <= BATCH for page in pages))
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertEqual(set(ids), {f"queued-{i}" for i in range(2, BATCH*8+1)})
+            self.assertEqual([r["event_id"] for r in await sweep(clients[0])], ["queued-1"])
+            self.assertFalse(await sweep(clients[1]))
+        finally:
+            await asyncio.gather(*(c.close() for c in clients))
 
     async def test_received_page_excludes_inflight_and_uncertain_attempts(self):
         raw=frame('work')

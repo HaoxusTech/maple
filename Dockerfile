@@ -2,7 +2,7 @@ FROM ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f57
 
 ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates cron curl wget git jq poppler-utils python3 python-is-python3 python3-aiohttp python3-pyte python3-venv python3-yaml tzdata w3m \
+    && apt-get install -y --no-install-recommends ca-certificates cron curl wget git jq poppler-utils python3 python-is-python3 python3-aiohttp python3-pyte python3-pil python3-venv python3-yaml tzdata w3m \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10000 maple \
     && install -d -o 10000 -g 10000 -m 0700 /workspace /conversation
@@ -81,8 +81,11 @@ USER maple
 FROM base AS runtime
 CMD ["python3", "-m", "scripts.run_worker_service", "--help"]
 
-# Only the deployment builder supplies committed history. Keep credentials and
-# unrelated branch refs out of the image. Both Sandbox roles use a read-only root.
+# Both roles use the same committed build context. Only InkBox receives Git.
+FROM runtime AS sandbox
+ARG MAPLE_REVISION
+LABEL org.opencontainers.image.revision=$MAPLE_REVISION maple.role=sandbox
+
 FROM runtime AS deployment-source
 ARG MAPLE_REVISION
 USER root
@@ -94,9 +97,13 @@ RUN git clone --quiet --no-checkout /tmp/source.bundle /opt/maple-source \
     && chmod -R a-w /opt/maple-source
 FROM runtime AS deployment
 ARG MAPLE_REVISION
+ARG MAPLE_SANDBOX_IMAGE
+LABEL maple.sandbox-image=$MAPLE_SANDBOX_IMAGE
 COPY --from=deployment-source /opt/maple-source /opt/maple-source
 USER root
-RUN git config --system --add safe.directory /opt/maple-source
+RUN git config --system --add safe.directory /opt/maple-source \
+    && test -n "$MAPLE_SANDBOX_IMAGE" && printf '%s\n' "$MAPLE_SANDBOX_IMAGE" > /etc/maple-sandbox-image \
+    && diff -qr --exclude='__pycache__' --exclude='*.pyc' /opt/maple/maple /opt/maple-source/maple
 USER maple
 ENV MAPLE_REVISION=$MAPLE_REVISION
 LABEL org.opencontainers.image.revision=$MAPLE_REVISION

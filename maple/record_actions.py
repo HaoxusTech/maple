@@ -20,8 +20,17 @@ class Records:
         approved = enabled if isinstance(enabled, dict) else {}
         self.skills = {name: [Path(path).parent.name for path in paths] for name, paths in approved.items()}
         self.enabled = frozenset(enabled)
-        reserved = set(conversation_actions(web=True, live_view=True)) | {"run", "plugins", "set_plugin"}
+        reserved = set(conversation_actions(web=True, live_view=True, source=True)) | {
+            "run", "plugins", "set_plugin", "read_skill"}
         root = Path(root).resolve()
+        self.guides = {}
+        for module, paths in approved.items():
+            for path in paths:
+                guide = root / path
+                if (guide.name != "SKILL.md" or not guide.is_relative_to(root / "skills")
+                        or guide.resolve() != guide):
+                    raise ValueError("Skill outside approved snapshot")
+                self.guides[module + "/" + guide.parent.name] = guide
         for module in json.loads(Path(catalog).read_bytes()):
             name = module["id"]
             if name not in self.enabled:
@@ -78,16 +87,20 @@ class Records:
         return {"status": "unverified"}
 
     def __contains__(self, name):
-        return name in self.entries
+        return name in self.entries or (name == "read_skill" and bool(self.guides))
 
     def actions(self):
+        if self.guides:
+            yield "read_skill", Action(
+                "Inspect an enabled skill to explain what it does. Describe practical uses in plain language.",
+                schema(skill={"enum": sorted(self.guides)}), read_only=True)
         for name, (_, spec, reading) in self.entries.items():
             if "render" in spec:
                 subjects = spec["subjects"] if spec["provider"] in self.enabled else []
-                label = dict(TEXT, minLength=1, maxLength=64)
+                label = dict(TEXT, minLength=1)
                 fields = schema(subject={"enum": ["custom", "canvas", *subjects]},
-                                title=dict(TEXT, minLength=1, maxLength=160), unit=label,
-                                source=dict(TEXT, minLength=1, maxLength=120),
+                                title=label, unit=label,
+                                source=label,
                                 prepared=dict(TEXT, pattern="^[0-9a-f]{64}$"),
                                 history={"type": "array", "minItems": 3, "maxItems": 300,
                                          "items": schema(date=dict(TEXT, maxLength=10),
@@ -111,6 +124,11 @@ class Records:
                                    schema(revision=TEXT, **{spec["collection"]: items}))
 
     async def invoke(self, name, args):
+        if name == "read_skill":
+            path = self.guides[args["skill"]]
+            with path.open(encoding="utf8") as guide:
+                text = guide.read(12001)
+            return {"instructions": text[:12000], "truncated": len(text) > 12000}
         script, spec, reading = self.entries[name]
         command = [sys.executable, "-I", str(script)]
         payload = b""
@@ -124,8 +142,8 @@ class Records:
                     contract = dict(self.actions())[name].parameters
                     if subject == "canvas":
                         contract["properties"].update(
-                            summary=dict(TEXT, minLength=1, maxLength=160),
-                            program=dict(TEXT, minLength=1, maxLength=12000),
+                            title=TEXT, source=TEXT, summary=TEXT,
+                            program=dict(TEXT, minLength=1),
                             data={"type": "object"},
                         )
                     error = next(Draft202012Validator(contract).iter_errors(args), None)
@@ -149,8 +167,8 @@ class Records:
             if args.get("chart_type") == "trend":
                 if args.get("subject") != "custom" or "history" in args or not args.get("source"):
                     return {"error": "Supply dated custom rows and a source for one trend."}
-            elif "reference" in args or len(args.get("rows", [])) > 12:
-                return {"error": "Only trends support a reference or more than 12 rows."}
+            elif "reference" in args:
+                return {"error": "Only trends support a reference."}
             payload = json.dumps(args, allow_nan=False).encode()
         elif reading:
             command += ["read"]

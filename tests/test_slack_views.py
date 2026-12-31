@@ -7,11 +7,11 @@ import os
 import tempfile
 from pathlib import Path
 from unittest import skipUnless
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import test_calendar as cal
 from test_maple_actions import call
-from maple import board_data
+from maple import board_data, view_history
 from maple.record_actions import Records
 from maple.turn_socket import serve
 from types import SimpleNamespace
@@ -24,7 +24,7 @@ from maple.audit_latch import AuditLatch
 from maple.slack_identity import SlackIdentity
 from maple.slack_ingress import SlackRequest
 from maple.slack_reply import SlackReply
-from maple.slack_views import SlackViews
+from maple.slack_views import Preview, SlackViews
 from maple.view_report import valid_report, pane_feedback
 from maple.thread_turn import ThreadTurn
 from test_mediation import CheckBox, Loader
@@ -146,7 +146,7 @@ class Fixture:
             calls={"1": {"name": "view_render"}},
             results={"1": {"report": report}},
         )
-        view = await self.panes.from_turn(log, set())
+        view = await self.panes.from_render(log, "1")
         receipt = await self.turn.deliver(request, "say", "Here’s the breakdown.", view=view)
         self.ts = receipt["ts"]
         self.card = self.sent[-1][1]["metadata"]["entities"][0]
@@ -295,15 +295,20 @@ class SlackViewTest(IsolatedAsyncioTestCase):
             self.assertEqual(pane_feedback(result)["text"], visual["summary"])
             wrong = await records.invoke("view_render", dict(receipt, subject="custom"))
             self.assertIn("error", wrong)
-            invalid = board_data.prepare(dict(visual, title="B" * 161))
-            self.assertIn("title", (await records.invoke("view_render", invalid))["error"])
+            long = dict(visual, title="A"*240, summary="B"*320, source="C"*210,
+                        program="/*" + "x"*13000 + "*/" + visual["program"])
+            updated = await records.invoke("view_render", board_data.prepare(long))
+            for field in ("title", "summary", "source", "program"):
+                self.assertEqual(updated["report"][field], long[field])
+            invalid = board_data.prepare(dict(visual, summary=123))
+            self.assertIn("error", await records.invoke("view_render", invalid))
 
     async def test_aligned_history_through_plugin_and_open_board(self):
         root = Path(__file__).resolve().parents[1]
         records = Records(root / "config/plugin-manifest.json",
                           root / "plugins/maple-view/modules/maple-view",
                           {"maple-view": ("skills/maple-view/SKILL.md",)})
-        args = dict(subject="custom", title="A" * 160, source="Sample closes", unit="%",
+        args = dict(subject="custom", title="A" * 240, source="Sample closes " * 20, unit="%",
                     rows=[dict(label="A", value=4), dict(label="B", value=2)],
                     history=[dict(date="2026-01-01", first=0, second=0),
                              dict(date="2026-01-02", first=-2, second=1),
@@ -389,6 +394,67 @@ class SlackViewTest(IsolatedAsyncioTestCase):
             self.assertEqual(await ws.receive_json(), {"updating": True})
             await panes.publish(change, "12345678.100")
             self.assertEqual(await ws.receive_json(), {"report": NEXT, "revision": 2, "updating": True})
+        self.assertEqual(await ws.receive_json(), {"updating": False})
+
+    async def test_board_event_reaches_both_devices_and_rejects_late_or_denied_changes(self):
+        panes = self.f.panes
+        row = panes.live[self.key]
+        phones = [await self.connect(await self.token()) for _ in range(2)]
+        for ws in phones:
+            await ws.receive_json()
+        card = panes.prepare(row.snapshot.scope, NEXT)
+        current = SimpleNamespace(scope=card.scope, request_order=20)
+        before = len(self.f.sent)
+        self.assertTrue(await panes.update(card, current))
+        for ws in phones:
+            self.assertEqual(await ws.receive_json(), {"revision": 2, "report": NEXT})
+        stale = panes.prepare(card.scope, FIRST)
+        self.assertFalse(await panes.update(stale, SimpleNamespace(scope=card.scope, request_order=10)))
+        self.f.gate.raw = b'{"decision":false,"explaination":"Denied","mutating":true}'
+        self.assertFalse(await panes.update(stale, SimpleNamespace(scope=card.scope, request_order=30)))
+        self.assertEqual(len(self.f.sent), before)
+        self.assertEqual(row.payload(), {"revision": 2, "report": NEXT})
+        for ws in phones:
+            await ws.close()
+
+    async def test_descriptive_label_survives_transport(self):
+        from maple.turn_socket import view_label
+        label = "Switching the book club turnout chart to a line chart with prominent dots and value labels."
+        with patch("maple.turn_socket._query", AsyncMock(return_value=label)):
+            self.assertEqual(await view_label(None, 0, "", "", "", ""), label)
+
+    async def test_progress_survives_reopen_and_ignores_late_labels(self):
+        panes = self.f.panes
+        row = panes.live[self.key]
+        ws = await self.connect(await self.token())
+        await ws.receive_json()
+        slow = asyncio.Future()
+        finish = panes.drawing(row.snapshot.scope, lambda: slow)
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        latest = panes.drawing(row.snapshot.scope, AsyncMock(return_value="Comparing returns"))
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        self.assertEqual((await ws.receive_json())["label"], "Comparing returns")
+        slow.set_result("Previous request")
+        again = await self.connect(await self.token())
+        state = await again.receive_json()
+        self.assertEqual(state["label"], "Comparing returns")
+        self.assertEqual(state["report"], FIRST)
+        finish()
+        self.assertEqual((await ws.receive_json())["label"], "Comparing returns")
+        latest()
+        self.assertEqual(await ws.receive_json(), {"updating": False})
+        self.assertFalse(row.labels)
+
+    async def test_status_model_failure_does_not_lose_chart(self):
+        panes = self.f.panes
+        row = panes.live[self.key]
+        ws = await self.connect(await self.token())
+        await ws.receive_json()
+        finish = panes.drawing(row.snapshot.scope, AsyncMock(side_effect=TimeoutError))
+        self.assertEqual(await ws.receive_json(), {"updating": True})
+        await panes.publish(panes.prepare(row.snapshot.scope, NEXT), "12345678.101")
+        self.assertEqual((await ws.receive_json())["report"], NEXT)
+        finish()
         self.assertEqual(await ws.receive_json(), {"updating": False})
 
     async def test_isolation_and_replay(self):
@@ -552,8 +618,10 @@ class SlackViewTest(IsolatedAsyncioTestCase):
         self.assertTrue(valid_report(result["report"]))
         self.assertEqual(data["type"],"bar")
         for bad in (dict(data,rows=[["a",0],["b",0]]), dict(data,unit="%"),
-                    dict(data,rows=[["a",-1],["b",4]]),dict(data,rows=[[str(x),x] for x in range(7)])):
+                    dict(data,rows=[["a",-1],["b",4]])):
             self.assertEqual(presentation(dict(report=bad),custom)["report"]["type"],"bar")
+        many = dict(data, rows=[[str(x), x] for x in range(14)])
+        self.assertEqual(presentation(dict(report=many), custom)["report"]["type"], "donut")
         partial = dict(data,title="Known amounts only")
         self.assertEqual(presentation(dict(report=partial),dict(subject="allocation"))["report"],partial)
         full = dict(data,title="Allocation · total 1000")
@@ -677,7 +745,7 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
         delivery = SimpleNamespace(receipts=self.scope, principal=OWNER, worker=worker,
                                    native_sessions=AsyncMock(), session_ledger=AsyncMock())
         service = SimpleNamespace(coordinator=SimpleNamespace(delivery=delivery, audit=self.audit),
-                                  composer=Path(__file__), sandbox_uid=0, view_panes=True,
+                                  composer=Path(__file__), sandbox_uid=0, view_panes=Mock(),
                                   active_plugins={"maple-view"})
         turn = ThreadTurn(service, None, None, None)
         turn.start_worker = AsyncMock()
@@ -704,6 +772,7 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
             await turn.process(self.request)
             await turn.process(self.request, observation="data-done",
                                outcome={"turn":{"turn_id":"data","status":"completed"}})
+        service.view_panes.drawing.assert_called_once()
         research, drawing = worker.send.await_args_list
         self.assertNotIn("worker_model", research.kwargs)
         self.assertTrue(turn.view_model)
@@ -768,6 +837,35 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
         await new.panes.revoke_owner(OWNER)
         self.assertFalse(await new.panes.present(f.click()))
 
+    async def test_overlapping_first_cards_open_latest_before_and_after_restart(self):
+        f, restarted = Fixture(), Fixture()
+        for app in (f, restarted):
+            await app.start()
+            app.panes.receipts = self.store
+            self.addAsyncCleanup(app.api.close)
+            self.addAsyncCleanup(app.panes.close, None)
+        pending = []
+        for thread, ts, report in (
+            ("123.45", "456.000001", FIRST), ("124.45", "456.000002", NEXT),
+        ):
+            await self.message("Can I see my savings on a chart?", thread=thread)
+            await self.log.append("user", "", {"text": self.request.text})
+            await self.log.history()
+            self.assertGreater(self.log.request_order, 0)
+            await self.log.append("result", "1", {"report": report})
+            card = f.panes.prepare(self.log.scope, report, render_key="1")
+            pending.append((card, ts, self.log))
+        for publication in reversed(pending):
+            self.assertTrue(await f.panes.publish(*publication))
+        for app in (f, restarted):
+            for card, ts, log in pending:
+                app.ts, app.card = ts, card.entity
+                self.assertTrue(await app.panes.present(app.click(thread_ts=log.scope[-1])))
+                row = app.panes.live[card.key]
+                self.assertEqual(row.snapshot.report, NEXT)
+                self.assertEqual(row.revision, 1)
+            await app.panes.close(None)
+
     async def test_original_card_recovers_newer_dm_thread_after_restart(self):
         f, new = Fixture(), Fixture()
         for app in (f, new):
@@ -785,11 +883,18 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
             if report == FIRST:
                 f.ts, f.card = ts, card.entity
         self.assertEqual(f.card["external_ref"], card.entity["external_ref"])
+        scope = (*self.log.scope[:-1], "123.45")
+        async def description(scope):
+            return await view_history.latest(self.store, scope, description_only=True)
+        self.assertEqual(await description(scope), {"title": NEXT["title"], "summary": None})
+        self.assertIsNone(await description((scope[0], "U2", *scope[2:])))
+        self.assertIsNone(await description((*scope[:3], "D2", scope[4])))
         await f.panes.close(None)
         self.assertFalse(await new.panes.present(f.click(thread_ts="124.45")))
         self.assertTrue(await new.panes.present(f.click()))
         self.assertEqual(new.panes.live[card.key].snapshot.report, NEXT)
         await new.panes.revoke_owner(OWNER)
+        self.assertIsNone(await description(scope))
         self.assertFalse(await new.panes.present(f.click()))
 
     async def test_revoke_evicted_board_by_key_before_restart(self):
@@ -851,6 +956,10 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
                     )
                 ]
             feedback = json.loads(inputs[-1]["output"])
+            if tuesday == 20:
+                self.assertTrue(feedback["board_updated"])
+                self.assertEqual(row.snapshot.report["rows"][-1], ["Tuesday", 20])
+                return [call(2, "say", silent=True)]
             self.assertEqual(feedback["chart_delivery"], "slack_pane")
             self.assertNotIn("\u25b0", feedback["text"])
             self.assertEqual(feedback["report"]["rows"], [["Monday", 18], ["Tuesday", tuesday]])
@@ -876,15 +985,23 @@ class ViewTurnTest(IsolatedAsyncioTestCase):
                 self.assertEqual(row.snapshot.report["rows"], [["Monday", 18], ["Tuesday", 22]])
 
                 await self.message(prompts["V.D.correct"], principal=OWNER, thread=self.request.thread_ts)
+                peer = AsyncMock()
+                row.previews["open"] = Preview(socket=peer)
                 tuesday = 20
                 await asyncio.wait_for(turn.process(self.request), 20)
-                self.assertEqual(len(f.sent), 2)
-                self.assertEqual(f.sent[1][1]["thread_ts"], body["thread_ts"])
+                self.assertEqual(len(f.sent), 1)
+                row.previews.pop("open")
+                peer.send_json.assert_awaited_once_with(row.payload())
                 self.assertEqual(row.revision, 2)
                 self.assertEqual(row.snapshot.report["rows"], [["Monday", 18], ["Tuesday", 20]])
                 await f.panes.close(None)
                 self.assertTrue((await f.panes._restore(self.log.scope)))
-                self.assertEqual(f.panes.live[key].snapshot.report, row.snapshot.report)
+                restored = f.panes.live[key]
+                self.assertEqual(restored.snapshot.report, row.snapshot.report)
+                self.assertEqual(restored.revision, 2)
+                self.assertEqual(restored.messages, row.messages)
+                self.assertEqual(restored.request_order, row.request_order)
+                self.assertGreater(restored.request_order, 0)
             finally:
                 server.cancel()
                 await asyncio.gather(server, return_exceptions=True)

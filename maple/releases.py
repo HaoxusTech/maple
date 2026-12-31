@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .cancellation import finish_shared_operation
 from .mediation import EffectUncertain, Mediator
+from .receipt_storage import SLACK_DELIVERY_ATTEMPTS
 from .slack_ingress import extract
 
 
@@ -87,8 +88,14 @@ class Releases:
         return b'{"status":"requested"}' if saved else b'{"status":"already_requested"}'
 
     async def idle(self):
-        return not (self.shared.users or self.shared.inflight or self.shared.saved
-                    or self.shared.scheduled_active or await self.shared.receipts.pending())
+        if self.shared.users or self.shared.inflight or self.shared.saved or self.shared.scheduled_active:
+            return False
+        async with self.shared.receipts._operation() as db:
+            if await db.fetchval("SELECT EXISTS (SELECT 1 FROM maple_task_queue.tasks "
+                                 "WHERE state IN ('queued','running','dispatching'))"):
+                return False
+        # Exhausted deliveries stay in the audit but cannot drain through the queue.
+        return not await self.shared.receipts.pending(max_attempts=SLACK_DELIVERY_ATTEMPTS)
 
     async def control(self, operation, event):
         """The existing private operator socket authenticates these requests."""

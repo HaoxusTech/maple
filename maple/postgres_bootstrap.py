@@ -21,7 +21,7 @@ _CONFIG = Path(__file__).resolve().parents[1] / 'config'
 _SCHEMAS = {
     'audit': ('checkbox-postgres.sql', 'checkbox-history-key.sql', 'checkbox-history-not-applied-key.sql',
               'checkbox-history-indexes.sql'),
-    'inkbox': ('audit-outbox-postgres.sql', 'slack-receipts-postgres.sql', 'action-log-postgres.sql',
+    'inkbox': ('audit-outbox-postgres.sql', 'slack-receipts-postgres.sql', 'action-log-postgres.sql', 'task-queue-postgres.sql',
                'worker-events-postgres.sql', 'slack-replies-postgres.sql',
                'github-outbox-postgres.sql', 'session-ledger-postgres.sql', 'native-user-sessions-postgres.sql',
                'native-session-immutable-postgres.sql', 'native-slack-thread-sessions-postgres.sql',
@@ -77,20 +77,25 @@ def plugin_grants(quoted_role):
     """
 
 
+def queue_grants(quoted_role):
+    sql = (_CONFIG / 'task-queue-grants-postgres.sql').read_text(encoding='utf-8')
+    return sql.replace(':"inkbox_role"', quoted_role)
+
+
 def reminder_grants(quoted_role):
     sql = (_CONFIG / 'reminder-grants-postgres.sql').read_text(encoding='utf-8')
     return sql.replace(':"inkbox_role"', quoted_role)
 
 
 def _state_grants(role):
-    return plugin_grants(f'"{role}"') + reminder_grants(f'"{role}"') + _outbox_grants(role) + f'''
+    return queue_grants(f'"{role}"') + plugin_grants(f'"{role}"') + reminder_grants(f'"{role}"') + _outbox_grants(role) + f'''
         GRANT USAGE ON SCHEMA maple_slack_receipts,maple_worker_events,maple_slack_replies,
             maple_github_outbox,maple_session_ledger TO "{role}";
         GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA maple_slack_receipts,maple_worker_events,
             maple_slack_replies,maple_github_outbox,maple_session_ledger TO "{role}";
         GRANT USAGE ON ALL SEQUENCES IN SCHEMA maple_slack_receipts,maple_worker_events,
             maple_slack_replies,maple_github_outbox,maple_session_ledger TO "{role}";
-        GRANT UPDATE(state,attempt) ON maple_slack_receipts.requests TO "{role}";
+        GRANT UPDATE(state,attempt,lease_until,failure_due) ON maple_slack_receipts.requests TO "{role}";
         GRANT UPDATE(refused) ON maple_slack_receipts.native_queue_inputs TO "{role}";
         GRANT UPDATE(state,attempt) ON maple_slack_receipts.interactions TO "{role}";
         GRANT UPDATE(state,attempt,retry_after_ns,outcome) ON maple_slack_receipts.control_reply_delivery TO "{role}";

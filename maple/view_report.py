@@ -26,7 +26,7 @@ def dated(history, columns):
 
 
 def label(s):
-    return isinstance(s, str) and 0 < len(s) <= 160 and s.isprintable()
+    return isinstance(s, str) and bool(s.strip()) and s.isprintable()
 
 
 def valid_row(row):
@@ -38,8 +38,8 @@ def valid_report(data):
     if isinstance(data, dict) and data.get("type") == "canvas":
         return (data.keys() - {"data"} == {"type", "title", "source", "summary", "program"}
                 and isinstance(data.get("data", {}), dict)
-                and all(label(data[k]) for k in ("title", "source", "summary"))
-                and isinstance(data["program"], str) and 0 < len(data["program"]) <= 12000
+                and all(isinstance(data[k], str) and data[k].strip() for k in ("title", "source", "summary"))
+                and isinstance(data["program"], str) and bool(data["program"].strip())
                 and len(json.dumps(data)) <= 32768)
     required = {"title", "source", "unit", "type", "rows"}
     if not isinstance(data, dict) or not required <= data.keys():
@@ -70,8 +70,8 @@ def valid_report(data):
 
 
 def composition(rows, unit):
-    """Small complete amounts only. Signed changes and percentages remain bars."""
-    return (2 <= len(rows) <= 6 and unit != "%" and all(value >= 0 for _, value in rows)
+    """Complete amounts only. Signed changes and percentages remain bars."""
+    return (unit != "%" and all(value >= 0 for _, value in rows)
             and sum(value > 0 for _, value in rows) >= 2)
 
 
@@ -105,6 +105,9 @@ def pane_feedback(result):
     report = result.get("report")
     if not valid_report(report):
         return result
+    if result.get("board_updated"):
+        return {"board_updated": True, "text": result["text"],
+                "guidance": "The board already changed. Stay silent for a visual-only edit unless the person needs a reply."}
     if report["type"] in ("comparison", "trend", "canvas"):
         return dict(chart_delivery="slack_pane", text=result["text"])
     lines = result["text"].splitlines()

@@ -1,5 +1,6 @@
 """Share one governed full response and reconcile an uncertain Slack share."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -8,10 +9,11 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .mediation import CapturedFile, EffectNotApplied, Mediator, ReviewUnavailable
+from .mediation import CapturedFile, EffectNotApplied, EffectUncertain, Mediator, ReviewUnavailable
 from .slack_ingress import SlackRequest, identifier
 from .slack_reply_limits import HTTP_TIMEOUT_SECONDS
 from .slack_presentation import FULL_FILE_NOTICE, MAX_RESPONSE_BYTES, PARTIAL_FILE_NOTICE, safe_preview
+from .outbound_files import FileRejected, check_file, MAX_IMAGE
 from .slack_workspace_attachment import ATTACHMENT_REPLY, valid_attachment_path
 
 
@@ -71,7 +73,8 @@ def _share_timestamp(result, *, file_id, channel, thread):
 
 
 class _FileExecutor:
-    def __init__(self, *, token, api_origin, upload_origin, outbox, key, expected):
+    def __init__(self, *, token, api_origin, upload_origin, outbox, key, expected, image_metadata=None):
+        self.image_metadata = image_metadata
         self.token, self.api_origin, self.upload_origin = token, api_origin, upload_origin
         self.outbox, self.key, self.expected = outbox, key, expected
 
@@ -161,13 +164,30 @@ class _FileExecutor:
                     'channel_id': binding['channel'], 'thread_ts': binding['thread_ts'],
                     'initial_comment': self.expected['preview']})
                 if not completed['ok']: raise ValueError('Slack did not confirm the file share')
-            info = await self._api(session, 'files.info', params={'file': file_id})
-        timestamp = _share_timestamp(info, file_id=file_id, channel=binding['channel'],
-                                     thread=binding['thread_ts'])
-        if (timestamp is None or 'filename' in binding and
-                (info['file'].get('name') != filename or info['file'].get('size') != self.expected['bytes'])):
+            # Slack may acknowledge the upload before its thread appears in files.info.
+            # Only repeat the read, never the upload or share.
+            for delay in (0, .25, .5, 1):
+                if delay:
+                    await asyncio.sleep(delay)
+                info = await self._api(session, 'files.info', params={'file': file_id})
+                timestamp = _share_timestamp(info, file_id=file_id, channel=binding['channel'],
+                                             thread=binding['thread_ts'])
+                changed = False
+                if timestamp and 'filename' in binding:
+                    file = info['file']
+                    size = file.get('size')
+                    # Slack can re-encode a photo. The upload ID and original
+                    # thread are still mandatory, as are the name and dimensions.
+                    changed = size != self.expected['bytes']
+                    if (file.get('name') != filename or type(size) is not int or size <= 0
+                            or changed and (not self.image_metadata or any(
+                                file.get(k) != v for k, v in self.image_metadata.items()))):
+                        timestamp = None
+                if timestamp or (not info['ok'] and info.get('error') != 'file_not_found'):
+                    break
+        if timestamp is None:
             raise ValueError('Slack did not confirm the expected file in the requested thread')
-        return json.dumps({'status': 'confirmed', 'file_id': file_id, 'ts': timestamp},
+        return json.dumps({'status': 'confirmed', 'file_id': file_id, 'ts': timestamp, 'changed': changed},
                           separators=(',', ':')).encode()
 
 
@@ -220,14 +240,10 @@ class SlackFileReply:
                     or not valid_attachment_path(filename) or '/' in filename
                     or not isinstance(content,bytes) or not content):
                 raise ValueError('Invalid saved attachment')
-        limit = MAX_RESPONSE_BYTES
-        if chat and filename in ("image.jpeg", "image.png"):
-            from .image_action import MAX_IMAGE, media_type
-            if filename != "image." + media_type(content):
-                raise ValueError("Unexpected image format")
-            limit = MAX_IMAGE
+        limit = MAX_IMAGE if chat and filename in ("image.jpeg", "image.png") else MAX_RESPONSE_BYTES
         if len(content) > limit:
             raise ValueError('Slack response file exceeds the supported limit')
+        image_metadata = await asyncio.to_thread(check_file, filename or "maple-response.txt", content)
         event_id, channel, thread = (identifier(request.event_id), identifier(request.channel_id),
                                      identifier(request.thread_ts))
         expected = {'method': 'slack_file_share', 'job_id': job_id, 'team_id': self.team_id,
@@ -239,7 +255,8 @@ class SlackFileReply:
         if filename is not None:
             expected['filename'] = filename
         executor = _FileExecutor(token=self.token, api_origin=self.api_origin, upload_origin=self.upload_origin,
-                                 outbox=self.outbox, key='maple-file:'+job_id, expected=expected)
+                                 outbox=self.outbox, key='maple-file:'+job_id, expected=expected,
+                                 image_metadata=image_metadata)
         result = await Mediator(self.audit, self.rules_loader, self.checkbox, executor,
                                 review_native_session_id=review_native_session_id).handle(
             principal=principal, request=json.dumps(expected, sort_keys=True, separators=(',', ':')).encode(),
@@ -264,4 +281,21 @@ class SlackFileReply:
             return {'decision': True, 'exhausted': True, 'share_started': output['share_started']}
         if output.get('status') != 'confirmed': raise ValueError('Invalid file delivery outcome')
         return {'decision': True, 'delivered': True, 'ts': output['ts'], 'thread': 'confirmed',
-                'fidelity': 'preview' if incomplete else 'exact', 'request_id': result.request_id}
+                'fidelity': 'preview' if incomplete else 'changed' if output.get('changed') else 'exact',
+                'request_id': result.request_id}
+
+
+async def share_attachment(service, request, principal, key, attachment):
+    job = str(uuid.uuid5(uuid.NAMESPACE_URL, request.event_id + ":" + key))
+    try:
+        result = await service.file_sender.post(
+            request=request, principal=principal, job_id=job, chat=True, attachment=attachment,
+            text=ATTACHMENT_REPLY, preview=ATTACHMENT_REPLY)
+    except (EffectNotApplied, ReviewUnavailable, FileRejected):
+        return {"error": "The file could not be shared."}
+    except (EffectUncertain, OSError, TimeoutError, ValueError):
+        result = {}
+    if result.get("delivered") and result.get("thread") == "confirmed":
+        return {"delivered": True, "file": True, "ts": result["ts"], "text": ATTACHMENT_REPLY,
+                "file_type": attachment[0].rsplit(".", 1)[-1].lower()}
+    return {"uncertain": True, "error": "File delivery unconfirmed. Do not send it again."}

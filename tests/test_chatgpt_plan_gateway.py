@@ -53,8 +53,9 @@ class PlanGatewayTests(unittest.IsolatedAsyncioTestCase):
         (self.directory / 'credentials.json').write_text(json.dumps(self.record))
         os.chmod(self.directory / 'credentials.json', 0o600)
         self.credentials = Credentials(self.directory, token_url=self.base + '/token')
-        self.gateway_runner, gateway_site = await PlanGateway(
-            self.credentials, 'fixture-gateway-key', responses_url=self.base + '/v1/responses').listen(0)
+        self.gateway = PlanGateway(
+            self.credentials, 'fixture-gateway-key', responses_url=self.base + '/v1/responses')
+        self.gateway_runner, gateway_site = await self.gateway.listen(0)
         gateway_port = gateway_site._server.sockets[0].getsockname()[1]
         self.gateway_url = f'http://127.0.0.1:{gateway_port}/v1/responses'
 
@@ -63,6 +64,25 @@ class PlanGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.credentials.close()
         await self.upstream_runner.cleanup()
         self.temporary.cleanup()
+
+    async def test_native_provider_only_receives_authenticated_image_calls(self):
+        from unittest.mock import AsyncMock
+        from maple.image_action import IMAGE_TOOL
+        self.gateway.images = AsyncMock()
+        self.gateway.images.respond.return_value = web.Response(text="image")
+        headers = {"Authorization": "Bearer fixture-gateway-key"}
+        body = {"tools": [IMAGE_TOOL]}
+        async with aiohttp.ClientSession() as session:
+            async with session.post(self.gateway_url, json=body) as response:
+                self.assertEqual(response.status, 401)
+            async with session.post(self.gateway_url, json={"input":"image_generation"},
+                                    headers=headers) as response:
+                self.assertEqual(response.status, 200)
+            self.gateway.images.respond.assert_not_called()
+            async with session.post(self.gateway_url, json=body, headers=headers) as response:
+                self.assertEqual(await response.text(), "image")
+        self.gateway.images.respond.assert_awaited_once_with(body)
+        self.assertEqual(len(self.records), 1)
 
     async def test_stream_preserves_reviewed_payload_and_separates_credentials(self):
         body = b'{"model":"fixture","input":[],"store":false,"stream":true}'

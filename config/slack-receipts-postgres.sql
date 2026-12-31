@@ -175,3 +175,13 @@ CREATE TABLE maple_slack_receipts.user_delivery_pause (
 
 REVOKE ALL ON ALL TABLES IN SCHEMA maple_slack_receipts FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA maple_slack_receipts FROM PUBLIC;
+
+ALTER TABLE maple_slack_receipts.delivery_pause
+    ADD COLUMN IF NOT EXISTS queue_id uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE maple_slack_receipts.requests
+    ADD COLUMN IF NOT EXISTS lease_until timestamptz,
+    ADD COLUMN IF NOT EXISTS failure_due timestamptz;
+CREATE INDEX IF NOT EXISTS slack_expiring ON maple_slack_receipts.requests(lease_until,sequence)
+    WHERE state='inflight' AND lease_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS slack_exhausted ON maple_slack_receipts.requests(failure_due,sequence)
+    WHERE state='uncertain' AND failure_due IS NOT NULL;

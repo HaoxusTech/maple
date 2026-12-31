@@ -5,6 +5,7 @@ import hashlib
 from contextlib import AsyncExitStack
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,7 +39,8 @@ class FixtureDocker(DockerUserSandbox):
     async def _docker(self, *args):
         self.calls.append(args)
         if args[:2] == ('volume', 'ls'):
-            return '\n'.join(self.volumes)
+            pattern = args[args.index('--filter')+1].removeprefix('name=')
+            return '\n'.join(name for name in self.volumes if re.match(pattern, name))
         if args[:2] == ('volume', 'create'):
             name = args[-1]
             self.volumes[name] = dict(value.split('=', 1) for value in args[3:-1:2])
@@ -146,6 +148,32 @@ class DockerUserSandboxTest(unittest.IsolatedAsyncioTestCase):
             profiles = await self.host.optional_plugin(principal, ['maple-syrup'])
             self.assertEqual(profiles.optional if profiles else None, {expected} if expected else None)
         self.assertIsNone(await self.host.optional_plugin('bob@example.org',['maple-syrup']))
+
+    async def test_verified_catalog_is_scoped_and_rejects_multiple_pins(self):
+        from unittest.mock import AsyncMock
+
+        alice = "alice@example.org"
+        self.host.approved_skills = ("base", "a"*64, 0)
+        self.host.approved_skill_profiles[alice] = ("one", "b"*64, 0)
+        self.host.alternatives[alice] = (("both", "c"*64, 0),)
+        self.host._check_profile_volume = AsyncMock()
+        description = dict(id="studio", name="Studio", description="Hours", add_on="Studio")
+        package = dict(repository=1, revision="d"*40, metadata=description)
+        other = dict(repository=2, revision="e"*40, metadata=None)
+        for difference in ({}, {"repository":3}, {"revision":"f"*40}):
+            self.host.profile_cache_limit = 1
+            self.host._chat_modules.clear()
+            self.host._docker = AsyncMock(side_effect=[
+                "{}", json.dumps({"studio":package}),
+                json.dumps({"studio":dict(package, **difference), "other":other})])
+            if difference:
+                with self.assertRaisesRegex(ValueError, "same approved pin"):
+                    await self.host.optional_plugin(alice, ["studio", "other"])
+            else:
+                selected = await self.host.optional_plugin(alice, ["studio", "other"])
+                self.assertEqual(selected.metadata, (description,))
+                self.assertEqual(len(self.host._chat_modules), 1)
+                self.assertIsNone(await self.host.optional_plugin("bob@example.org", ["studio"]))
 
     async def test_account_profile_choices_mount_only_the_selected_snapshot(self):
         from unittest.mock import AsyncMock, patch
@@ -408,6 +436,52 @@ class DockerUserSandboxTest(unittest.IsolatedAsyncioTestCase):
                 pass
         self.assertEqual(paths.composer.read_text(), 'preserve me')
 
+    async def test_shared_chat_outlives_first_lease_and_keeps_other_accounts_separate(self):
+        def open_chat(email, user, root):
+            args = dict(principal=email, user_id=user, conversation=SlackConversation("D1",root))
+            return self.host.provision(**args, paths=self.host.paths_for(**args),
+                                       native_thread=None, defer_worker=True)
+
+        async with AsyncExitStack() as remaining:
+            async with open_chat("alice@example.org", "U1", "123.45"):
+                first, = self.host.containers
+                await remaining.enter_async_context(open_chat("alice@example.org", "U1", "123.46"))
+                self.assertEqual(list(self.host.containers), [first])
+                await remaining.enter_async_context(open_chat("bob@example.org", "U2", "123.47"))
+                self.assertEqual(len(self.host.containers), 2)
+                homes = {row["home"] for row in self.host.containers.values()}
+                self.assertEqual(len(homes), 2)
+                mounts = {arg for row in self.host.containers.values() for arg in row["args"]
+                          if arg.endswith("target=/relay,readonly")}
+                self.assertEqual(len(mounts), 2)
+            self.assertTrue(self.host.containers[first]["running"])
+        self.assertEqual(self.host.containers, {})
+        self.assertFalse(self.host._chats)
+
+    async def test_shared_composer_uses_host_route_even_when_text_names_the_other_route(self):
+        from maple.turn_socket import serve, view_label
+        from unittest.mock import AsyncMock
+        path = Path(self.temp) / "composer.sock"
+        routes = ["a"*32, "b"*32]
+        models = {key: AsyncMock() for key in routes}
+        for key, model in models.items():
+            model.view_label.return_value = key
+        task = asyncio.create_task(serve(path, os.getuid(), os.getgid(), None, [], None,
+                                         route_model=models.__getitem__))
+        try:
+            async with asyncio.timeout(3):
+                while not path.exists():
+                    await asyncio.sleep(.01)
+            results = await asyncio.gather(*(
+                view_label(path, os.getuid(), "event:"+key, "model", "probe", other, relay=key)
+                for key, other in zip(routes, reversed(routes))))
+            self.assertEqual(results, routes)
+            for key in routes:
+                models[key].view_label.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_one_users_conversations_do_not_share_native_state_or_relay_paths(self):
         principal,user='alice@example.org','U1'
         first_scope=SlackConversation('D1','123.45')
@@ -419,8 +493,13 @@ class DockerUserSandboxTest(unittest.IsolatedAsyncioTestCase):
                                        paths=paths,conversation=conversation)
 
         saved='00000000-0000-4000-8000-000000000001'
+        one, two = [self.host.paths_for(principal=principal,user_id=user,conversation=c)
+                    for c in (first_scope, second_scope)]
+        self.assertEqual(one.composer, two.composer)
+        self.assertNotEqual(one.chat_model, two.chat_model)
+        self.assertNotEqual(one.worker, two.worker)
         async with provision(first_scope),provision(second_scope):
-            self.assertEqual(len(self.host.containers),4)
+            self.assertEqual(len(self.host.containers),3)
             workers=[item for item in self.host.containers.values() if item['labels']['maple.role']=='worker']
             self.assertEqual(workers[0]['home'],workers[1]['home'])
             self.assertEqual(len(workers[0]['volumes']-workers[1]['volumes']),1)

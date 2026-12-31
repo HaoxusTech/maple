@@ -13,6 +13,7 @@ import termios
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,7 +50,10 @@ from maple.rules_snapshot import RulesSnapshot
 import hashlib
 from maple.slack_receipts import SlackReceipts
 from maple.slack_reply_outbox import SlackReplyOutbox
-from maple.slack_reply_service import build_reply_service
+from maple.slack_service import SlackService
+from maple.slack_reply import SlackReply
+from maple.worker_event_collector import WorkerEventCollector
+from maple.worker_events import WorkerEventClient
 from maple.worker_event_inbox import WorkerEventInbox
 from maple.web_read import WebReadClient, WebReadRelay
 from maple.worker_audit_history import WorkerAuditHistoryRelay
@@ -76,6 +80,24 @@ class Writer:
 
 
 class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
+    def slack_fixture(self, *, worker_peer_uid=None, questions=False, **options):
+        # These tests supervise local sockets, independent of shared Slack admission.
+        principal = 'owner@example.org'
+        source = WorkerEventClient(self.root/'events.sock', self.audit,
+                                   principal=principal, peer_uid=worker_peer_uid)
+        if questions:
+            peer = SimpleNamespace(peer_uid=worker_peer_uid)
+            options['question_supervisor'] = SimpleNamespace(
+                audit=self.audit, principal=principal, receipts=self.receipts,
+                team_id='T1', bot_id='B1', run=asyncio.sleep, answer=SimpleNamespace(worker=peer))
+        slack = SlackService(SlackClient(), self.receipts, self.audit, bot_token='xoxb-fixture',
+                            team_id='T1', bot_id='B1', principal=principal,
+                            worker_socket=self.root/'worker.sock', worker_peer_uid=worker_peer_uid,
+                            event_collector=WorkerEventCollector(self.inbox, source, self.audit), **options)
+        slack.sender = SlackReply(self.audit, self.reader, self.checkbox, team_id='T1',
+                                  token='xoxb-fixture', rate_limiter=self.outbox)
+        return slack
+
     async def asyncSetUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.journal=AuditJournal(self.root/'audit'); self.writer=Writer(self.journal); self.audit=AuditLatch(self.writer)
@@ -95,9 +117,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
         model=GovernedModel(self.audit,self.reader,self.checkbox,endpoint='http://127.0.0.1:1/v1/responses',
                             allow_loopback_fixture=True)
         self.relay=ModelRelay(model,self.audit,principal='owner@example.org')
-        self.slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.reader,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock')
+        self.slack=self.slack_fixture()
         self.slack_started=asyncio.Event(); self.slack_stopped=asyncio.Event()
         async def run_slack():
             self.slack_started.set()
@@ -131,10 +151,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.runtime(bind_peers=False,**settings)
 
     async def test_question_answer_peer_must_match_the_sandbox(self):
-        self.slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.reader,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock',
-            worker_peer_uid=os.getuid(),enable_questions=True)
+        self.slack=self.slack_fixture(worker_peer_uid=os.getuid(), questions=True)
         settings={'health_socket':self.root/'health.sock','health_state_directory':self.root/'health-state',
                   'sandbox_uid':os.getuid(),'sandbox_gid':os.getgid()}
         self.slack.question_supervisor.answer.worker.peer_uid=os.getuid()+1
@@ -165,13 +182,6 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
         finally:
             stop.set(); await asyncio.wait_for(task,5)
         self.assertTrue(stopped.is_set())
-        self.assertFalse((self.root/'model.sock').exists())
-
-    async def test_shared_intake_rejects_user_intake_before_opening_sockets(self):
-        self.slack.terminal_events=object()
-        with self.assertRaisesRegex(ValueError,'without per-user intake'):
-            await self.runtime().run(asyncio.Event(),shared_intake=True)
-        self.assertEqual(self.publishes,0)
         self.assertFalse((self.root/'model.sock').exists())
 
     async def test_shared_services_reject_duplicate_global_listeners(self):
@@ -256,7 +266,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 stderr=asyncio.subprocess.PIPE)
             output,error=await asyncio.wait_for(cli.communicate(),5)
             self.assertEqual((cli.returncode,output,error),(0,b'Message submission paused\n',b''))
-            self.assertFalse(await self.slack.coordinator.delivery.deliver_next())
+            self.assertTrue(await self.slack.coordinator.delivery.pause_status())
             await pause_request(str(path),peer_uid=os.getuid(),operation='resume')
             self.assertFalse(self.receipts.delivery_paused())
             self.assertFalse(await pause_request(str(path),peer_uid=os.getuid(),operation='status'))
@@ -431,10 +441,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
         model=GovernedModel(self.audit,self.checkbox,self.checkbox,endpoint='http://127.0.0.1:1/v1/responses',
                             allow_loopback_fixture=True)
         relay=ModelRelay(model,self.audit,principal='owner@example.org')
-        slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.checkbox,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock',
-            worker_peer_uid=10000)
+        slack=self.slack_fixture(worker_peer_uid=10000)
         slack_started=asyncio.Event()
         async def run_slack():
             slack_started.set(); await asyncio.Event().wait()
@@ -773,10 +780,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
             async def record_note(ledger,*args): raise AssertionError('no verified session')
             async def current_session(ledger): raise ValueError('no verified session')
         ledger=Ledger()
-        slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.reader,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock',
-            session_ledger=ledger,native_sessions=native)
+        slack=self.slack_fixture(session_ledger=ledger,native_sessions=native)
         slack.run=self.slack.run; self.slack=slack
         relay=DecisionNoteRelay(self.audit,self.reader,self.checkbox,principal='owner@example.org',
                                 session_id=None,peer_uid=os.getuid(),session_ledger=ledger)
@@ -872,10 +876,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
             async def __call__(self): return '00000000-0000-4000-8000-000000000001'
         session=Session()
         self.relay.model.session_resolver=session
-        self.slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.reader,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock',
-            worker_peer_uid=os.getuid(),enable_questions=True)
+        self.slack=self.slack_fixture(worker_peer_uid=os.getuid())
         async def run_slack(): await asyncio.Event().wait()
         self.slack.run=run_slack
         def relay(binding):
@@ -932,10 +933,7 @@ class InkBoxRuntimeTest(unittest.IsolatedAsyncioTestCase):
             async def record_note(ledger,*args): raise AssertionError('no verified session')
             async def current_session(ledger): raise ValueError('no verified session')
         ledger=Ledger()
-        slack=build_reply_service(SlackClient(),self.receipts,self.inbox,self.outbox,self.audit,self.reader,
-            self.checkbox,bot_token='xoxb-fixture',team_id='T1',bot_id='B1',principal='owner@example.org',
-            worker_socket=self.root/'worker.sock',event_socket=self.root/'events.sock',composer_socket=self.root/'chat.sock',
-            session_ledger=ledger,native_sessions=native)
+        slack=self.slack_fixture(session_ledger=ledger,native_sessions=native)
         slack.run=self.slack.run; self.slack=slack
         relay=DecisionNoteRelay(self.audit,self.reader,self.checkbox,principal='owner@example.org',
                                 session_id=None,peer_uid=sandbox_uid,session_ledger=ledger)

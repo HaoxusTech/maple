@@ -99,8 +99,13 @@ class InkBoxRuntime:
         if chat_model_socket is not None:
             chat_path = _path(chat_model_socket)
             worker_parent = _path(model_socket).parent
-            if (not shared_services or chat_path.parent.parent != worker_parent.parent
-                    or chat_path.parent == worker_parent):
+            from .workspace_worktrees import principal_worktree_id
+            scoped_relay = (chat_path.parent.name == "models"
+                            and re.fullmatch("[a-f0-9]{32}", worker_parent.parent.name)
+                            and chat_path == worker_parent.parent.parent / principal_worktree_id(model_relay.principal)
+                            / "models" / worker_parent.parent.name)
+            if (not shared_services or not scoped_relay and (
+                    chat_path.parent.parent != worker_parent.parent or chat_path.parent == worker_parent)):
                 raise ValueError('The chat model socket requires a separate shared-runtime mount')
             paths.append(chat_path)
         if start_worker is not None and (chat_model_socket is None or not callable(start_worker)):

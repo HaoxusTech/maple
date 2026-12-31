@@ -7,7 +7,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .calendar_events import edit_event, event_window, local_time, next_link
-from .scheduled_actions import _OPEN, _local
+from .scheduled_actions import _OPEN, _local, lock_schedules, stopped
 
 
 async def _events(db, owner, event_id=None):
@@ -34,8 +34,7 @@ async def _transaction(log, operation, *args):
     async with log.receipts._operation() as db:
         try:
             async with db.transaction():
-                await db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
-                                 json.dumps(log.scope[:3]))
+                await lock_schedules(db, log)
                 result = await operation(db, append, log, *args)
         except (ValueError, KeyError, OverflowError) as exc:
             return {"applied": False, "error": str(exc)}
@@ -143,6 +142,8 @@ async def calendar_action(log, key, name, args, zone, *, now=None):
 
 
 async def _register(db, append, log, key, name, args, now):
+    if await stopped(db, log):
+        return {"error": "Previous work was stopped. Do not reschedule it."}
     args = {k: v for k, v in args.items() if k != "repeat"}
     event = _find(await _events(db, log.scope[:3], args["event"]), args["event"])
     job = next_link(event, dict(action=name, args=args, link=str(uuid4()), zone=event["timezone"]), now, set())

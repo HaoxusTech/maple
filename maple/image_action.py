@@ -1,25 +1,15 @@
 """InkBox image creation through the deployment's reviewed Responses route."""
 import base64
 import json
-import uuid
 
 from .mediation import EffectNotApplied, EffectUncertain, ReviewUnavailable
 from .model_limits import MAX_REQUEST_BYTES
 from .response_frames import ResponseFrames
-from .slack_workspace_attachment import ATTACHMENT_REPLY
+from .outbound_files import MAX_IMAGE, media_type
+from .slack_file_reply import share_attachment
 
-# The 1 MiB action frame includes base64 plus the review envelope. Its
-# nested audit record must also fit after two more base64 encodings.
-MAX_IMAGE = 512 * 1024
+
 IMAGE_TOOL = {"type": "image_generation", "output_format": "jpeg", "output_compression": 82}
-
-
-def media_type(data):
-    if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
-        return "jpeg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB\x60\x82"):
-        return "png"
-    raise ValueError("Expected JPEG or PNG")
 
 
 async def render(model, alias, principal, source, prompt, reference):
@@ -94,15 +84,4 @@ async def share_image(service, request, principal, key, args, parts):
         return {"error": "Couldn't obtain a finished image. Nothing was sent to chat."}
     if isinstance(image, dict):
         return image
-    job = str(uuid.uuid5(uuid.NAMESPACE_URL, request.event_id + ":" + key))
-    try:
-        result = await service.file_sender.post(
-            request=request, principal=principal, job_id=job, chat=True, attachment=image,
-            text=ATTACHMENT_REPLY, preview=ATTACHMENT_REPLY)
-    except (EffectNotApplied, ReviewUnavailable):
-        return {"error": "The image was created but could not be shared."}
-    except (EffectUncertain, OSError, TimeoutError, ValueError):
-        result = {}
-    if result.get("delivered") and result.get("thread") == "confirmed":
-        return {"delivered": True, "file": True, "ts": result["ts"], "text": ATTACHMENT_REPLY}
-    return {"uncertain": True, "error": "Image delivery unconfirmed. Do not send it again."}
+    return await share_attachment(service, request, principal, key, image)
