@@ -24,7 +24,9 @@ def settings(container):
     image = container['Image']
     args = config['Cmd'].copy()
     index = args.index('--sandbox-image') + 1
-    if args[index] != image or host['AutoRemove'] or host['Privileged']:
+    # Allow migration from a previous single-image release only as the current service.
+    sandbox = config['Labels'].get('maple.sandbox-image', image)
+    if args[index] != sandbox or host['AutoRemove'] or host['Privileged']:
         raise ValueError('Expected a retained service with a pinned Sandbox image')
     args[index] = None
     env = dict(item.split('=', 1) for item in config['Env'])
@@ -42,6 +44,12 @@ def prepare(current, candidate, job):
             or settings(current) != settings(candidate)):
         raise ValueError('Replacement does not preserve deployment settings')
     image = candidate['Image']
+    sandbox = candidate['Config']['Labels'].get('maple.sandbox-image')
+    if (not sandbox or sandbox == image or
+            docker('image','inspect','--format','{{index .Config.Labels "maple.role"}} '
+                   '{{index .Config.Labels "org.opencontainers.image.revision"}}',sandbox)
+            != 'sandbox ' + job['target']):
+        raise ValueError('Wrong Sandbox image')
     if candidate['Config']['Labels']['org.opencontainers.image.revision'] != job['target']:
         raise ValueError('Wrong release')
     if docker('run','--rm','--network','none','--entrypoint','git',image,

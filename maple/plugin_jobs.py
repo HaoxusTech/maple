@@ -70,29 +70,48 @@ async def sync(service, request, principal, zone):
             writes.append((log, "schedule", uuid4().hex, record))
         changes = [(await owner.insert(db, kind, key, payload), owner, kind, key, payload)
                    for owner, kind, key, payload in writes]
+        if profiles:
+            choice = await db.fetchval("""
+                SELECT max(sequence) FROM maple_slack_receipts.actions
+                WHERE (team,person,principal,channel,thread,source)=($1,$2,$3,$4,$5,$6)
+                  AND kind='plugin_choice'
+            """, *log.scope, log.source)
+            if choice:
+                marker = "plugin_synced", str(choice), {}
+                changes.append((await log.insert(db, *marker), log, *marker))
     for seq, owner, kind, key, payload in changes:
         if seq:
             await owner.record(seq, kind, key, payload)
 
 
 async def restore(service):
-    """Backfill deployments with existing conversations, including users who are offline."""
+    """Recover interrupted activation only. Persistent schedules already survive restart."""
     if not service.plugin_manifest:
         return
-    async with service.receipts._operation() as db:
-        rows = await db.fetch("""
-            SELECT DISTINCT ON (a.person,a.principal) a.principal,o.raw_frame
-            FROM maple_slack_receipts.actions a
-            JOIN maple_slack_receipts.requests r ON r.event_id=a.source AND r.state='confirmed'
-            JOIN maple_slack_receipts.observations o ON o.sequence=r.first_observation
-            WHERE a.team=$1 AND a.kind='user'
-            ORDER BY a.person,a.principal,a.sequence DESC
-        """, service.team_id)
-    for row in rows:
-        request = extract(bytes(row["raw_frame"]), team_id=service.team_id, bot_id=service.bot_id)
-        try:
-            principal, zone = await service.identity.resolve_chat(request)
-            if principal == row["principal"]:
-                await sync(service, request, principal, zone)
-        except Exception as error:
-            await service._record("plugin_restore_failed", user_id=request.user_id, error=error)
+    cursor = 0
+    while True:
+        async with service.receipts._operation() as db:
+            rows = await db.fetch("""
+                SELECT a.sequence,a.principal,o.raw_frame
+                FROM maple_slack_receipts.actions a
+                JOIN maple_slack_receipts.requests r ON r.event_id=a.source AND r.state='confirmed'
+                JOIN maple_slack_receipts.observations o ON o.sequence=r.first_observation
+                WHERE a.team=$1 AND a.kind='plugin_choice' AND a.sequence>$2
+                  AND NOT EXISTS (
+                    SELECT FROM maple_slack_receipts.actions m
+                    WHERE (m.team,m.person,m.principal,m.channel,m.thread,m.source)=
+                          (a.team,a.person,a.principal,a.channel,a.thread,a.source)
+                      AND m.kind='plugin_synced' AND m.sequence>a.sequence)
+                ORDER BY a.sequence LIMIT 32
+            """, service.team_id, cursor)
+        if not rows:
+            return
+        cursor = rows[-1]["sequence"]
+        for row in rows:
+            request = extract(bytes(row["raw_frame"]), team_id=service.team_id, bot_id=service.bot_id)
+            try:
+                principal, zone = await service.identity.resolve_chat(request)
+                if principal == row["principal"]:
+                    await sync(service, request, principal, zone)
+            except Exception as error:
+                await service._record("plugin_restore_failed", user_id=request.user_id, error=error)

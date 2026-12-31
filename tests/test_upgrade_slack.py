@@ -10,6 +10,27 @@ if sys.platform == 'linux':
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux Docker host')
 class UpgradeTest(unittest.TestCase):
+    def test_only_matching_runtime_may_replace_old_single_image(self):
+        def container(image, sandbox=None):
+            labels = {"org.opencontainers.image.revision": image}
+            if sandbox:
+                labels["maple.sandbox-image"] = sandbox
+            return dict(Image=image, State=dict(Running=False, Status="created"),
+                        HostConfig=dict(AutoRemove=False, Privileged=False), Mounts=[],
+                        Config=dict(Labels=labels, Env=["MAPLE_REVISION=" + image],
+                                    Cmd=["--sandbox-image", sandbox or image],
+                                    User="maple", Entrypoint=None, WorkingDir="/opt/maple"))
+
+        old, new = container("old"), container("new", "runtime")
+        with patch.object(upgrade_slack, "docker", side_effect=["sandbox new", "new", "ok"]):
+            upgrade_slack.prepare(old, new, {"target": "new"})
+        with patch.object(upgrade_slack, "docker", return_value="sandbox old"):
+            with self.assertRaisesRegex(ValueError, "Wrong Sandbox"):
+                upgrade_slack.prepare(old, new, {"target": "new"})
+        new["Config"]["Cmd"][-1] = "old"
+        with self.assertRaisesRegex(ValueError, "pinned Sandbox"):
+            upgrade_slack.prepare(old, new, {"target": "new"})
+
     def test_work_arriving_during_preflight_resumes_without_stopping_service(self):
         actions = []
         job = dict(status='pending', paused=False, idle=True, connected=True, selected=True,

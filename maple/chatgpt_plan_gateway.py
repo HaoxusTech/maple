@@ -88,9 +88,10 @@ class Credentials:
 
 
 class PlanGateway:
-    def __init__(self, credentials, key, *, responses_url=RESPONSES_URL):
+    def __init__(self, credentials, key, *, responses_url=RESPONSES_URL, images=None):
         if not isinstance(key, str) or not key or not key.isascii() or '\n' in key or '\r' in key:
             raise ValueError('A local gateway key is required')
+        self.images = images
         self.credentials, self.key, self.responses_url = credentials, key, responses_url
 
     async def responses(self, request):
@@ -105,6 +106,14 @@ class PlanGateway:
             return web.json_response({'error':'Model request exceeds gateway limit'},status=413)
         if len(body) > MAX_GATEWAY_REQUEST_BYTES:
             return web.json_response({'error':'Model request exceeds gateway limit'},status=413)
+        if self.images is not None:
+            try:
+                payload = json.loads(body)
+            except (ValueError, RecursionError):
+                return web.json_response({"error": "Invalid request"}, status=400)
+            from .image_action import IMAGE_TOOL
+            if isinstance(payload, dict) and payload.get("tools") == [IMAGE_TOOL]:
+                return await self.images.respond(payload)
         response = None
         try:
             token = await self.credentials.access_token()

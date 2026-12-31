@@ -7,7 +7,7 @@ import re
 
 from .checkbox_audit_outbox_postgres import _check_role as _check_audit_role
 from .github_outbox_postgres import _check_role as _check_github_role
-from .postgres_bootstrap import plugin_grants, reminder_grants
+from .postgres_bootstrap import plugin_grants, reminder_grants, queue_grants
 from .native_user_sessions import _check_role as _check_native_role, _identity, _thread
 from .session_audit_history import _event
 from .session_ledger_postgres import _check_role as _check_ledger_role
@@ -157,12 +157,15 @@ async def migrate(db, *, principal, team_id, bot_id, user_id, thread_id, runtime
         await db.execute(native_guard_sql)
         quoted_role = await db.fetchval('SELECT quote_ident($1)', runtime_role)
         await db.execute((_CONFIG / 'plugins-postgres.sql').read_text(encoding='utf-8'))
+        await db.execute((_CONFIG / 'slack-queue-postgres.sql').read_text().replace(':"inkbox_role"', quoted_role))
         await db.execute(plugin_grants(quoted_role))
         await db.execute((_CONFIG / 'action-log-postgres.sql').read_text(encoding='utf-8'))
         await db.execute(f'GRANT SELECT,INSERT ON maple_slack_receipts.actions TO {quoted_role}; '
                          f'GRANT USAGE ON SEQUENCE maple_slack_receipts.actions_sequence_seq TO {quoted_role}')
         await db.execute((_CONFIG / 'managed-schedule-occurrences-postgres.sql').read_text(encoding='utf-8'))
         await db.execute(reminder_grants(quoted_role))
+        await db.execute((_CONFIG / 'task-queue-postgres.sql').read_text(encoding='utf-8'))
+        await db.execute(queue_grants(quoted_role))
         if await db.fetchval("SELECT to_regclass('maple_slack_receipts.user_delivery_pause')") is None:
             await db.execute(user_pause_sql)
             await db.execute(f'GRANT SELECT,INSERT ON maple_slack_receipts.user_delivery_pause TO {quoted_role}; '

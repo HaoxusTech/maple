@@ -15,7 +15,7 @@ import uuid
 from .native_user_sessions import SlackConversation
 from .postgres_config import postgres_dsn
 from .postgres_permissions import require_transaction_role
-from .receipt_storage import (ReceiptConflict, StaleAttempt, RetryExhausted, control_outcome, control_reply_outcome, message_identifier,
+from .receipt_storage import (SLACK_DELIVERY_ATTEMPTS, ReceiptConflict, StaleAttempt, RetryExhausted, control_outcome, control_reply_outcome, message_identifier,
                               followup_correlation, followup_turn, is_followup_correlation,
                               UNCERTAIN_ANSWER, UNCERTAIN_MODAL, question_notice_outcome, question_outcome,
                               question_view_source, payload_digest)
@@ -31,7 +31,7 @@ class ReceiptUnavailable(RuntimeError):
 _LOCK = 0x4D41504C45534C4B
 _TABLES = {'actions','identity','observations','requests','message_ids','interactions','question_views','question_outcomes','local_git_recoveries','question_notice_delivery','turn_bindings','native_queue_inputs','sandbox_inputs','followup_attempts','control_outcomes','control_reply_delivery','conversation_activity','preservation_goals','user_conversation_activity','user_preservation_goals','delivery_pause','user_delivery_pause'}
 _SEQUENCES = {'actions_sequence_seq','observations_sequence_seq','requests_sequence_seq','interactions_sequence_seq','turn_bindings_sequence_seq','sandbox_inputs_sequence_seq','control_outcomes_sequence_seq'}
-_UPDATES = {'requests':{'state','attempt'},'native_queue_inputs':{'refused'},'interactions':{'state','attempt'},'control_reply_delivery':{'state','attempt','retry_after_ns','outcome'},
+_UPDATES = {'requests':{'state','attempt','lease_until','failure_due'},'native_queue_inputs':{'refused'},'interactions':{'state','attempt'},'control_reply_delivery':{'state','attempt','retry_after_ns','outcome'},
             'question_notice_delivery':{'state','attempt','retry_after_ns','outcome'},
             'conversation_activity':{'revision','boot_id','last_ns','last_wall_ns','goal_id','armed'},'delivery_pause':{'paused'},
             'user_delivery_pause':{'paused'},
@@ -49,7 +49,10 @@ class PostgresSlackReceipts:
     def __init__(self,connection,*,team_id,bot_id,principal,boot_id,owner=None,user_id=None,conversation=None,unthreaded_only=False,thread_scoped=False):
         self._owner=self if owner is None else owner
         if owner is None:
-            self._connection=connection; self._failed=False; self._lock=asyncio.Lock(); self._scopes={}
+            self._connection=connection; self._failed=False; self._lock=asyncio.Lock(); self._scopes={}; self._principals={}
+            self.schedule_changed = asyncio.Event()
+        else:
+            self.schedule_changed = owner.schedule_changed
         self.team_id,self.bot_id,self.principal,self.boot_id=team_id,bot_id,principal,boot_id
         self.user_id=user_id; self.conversation=conversation; self._closed=False
         self.unthreaded_only=unthreaded_only
@@ -85,9 +88,10 @@ class PostgresSlackReceipts:
         if len(principal)>256: raise ValueError('Receipt identity is too long')
         old=self._scopes.get(user_id)
         if old is not None and old!=principal: raise ReceiptConflict('Slack receipt scope changed principal')
-        if any(user!=user_id and value==principal for user,value in self._scopes.items()):
+        if self._principals.get(principal, user_id) != user_id:
             raise ReceiptConflict('Receipt principal already has a different Slack user')
         self._scopes[user_id]=principal
+        self._principals[principal]=user_id
         return _ScopedSlackReceipts(None,team_id=self.team_id,bot_id=self.bot_id,principal=principal,
                                     boot_id=self.boot_id,owner=self,user_id=user_id,conversation=conversation,
                                     unthreaded_only=unthreaded_only,thread_scoped=self.thread_scoped)
@@ -155,7 +159,7 @@ class PostgresSlackReceipts:
             raise ReceiptConflict('Slack interaction does not belong to this user')
 
     @classmethod
-    async def open(cls,secret_path,*,team_id,bot_id,principal,allow_insecure_loopback_fixture=False,thread_scoped=False):
+    async def open(cls,secret_path,*,team_id,bot_id,principal,allow_insecure_loopback_fixture=False,thread_scoped=False,queue_id=None):
         import asyncpg
         team_id,bot_id,principal=identifier(team_id),identifier(bot_id),canonical_principal(principal)
         if principal.startswith('slack:') and principal.split(':')[1]!=team_id:
@@ -169,6 +173,9 @@ class PostgresSlackReceipts:
             server_settings={'application_name':'maple-slack-receipts','synchronous_commit':'on'})
         try:
             await _check_role(connection)
+            if queue_id is not None:
+                from .request_queue import check_queue
+                await check_queue(connection, queue_id)
             try:
                 for table in ('user_conversation_activity','user_preservation_goals'):
                     await connection.execute(f'SELECT conversation_key FROM maple_slack_receipts.{table} LIMIT 0')
@@ -191,7 +198,7 @@ class PostgresSlackReceipts:
                     'ON CONFLICT DO NOTHING',boot_id,now)
                 await connection.execute('UPDATE maple_slack_receipts.conversation_activity SET last_ns=$2,last_wall_ns=$3 '
                     'WHERE singleton=true AND boot_id=$1 AND last_ns>$2',boot_id,now,time.time_ns())
-                await connection.execute("UPDATE maple_slack_receipts.requests SET state='uncertain' WHERE state='inflight'")
+                await connection.execute("UPDATE maple_slack_receipts.requests SET state='uncertain' WHERE state='inflight' AND lease_until IS NULL")
                 await connection.execute('INSERT INTO maple_slack_receipts.question_outcomes '
                     '(interaction_id,attempt,status,reason_raw) '
                     "SELECT event_id,attempt,'uncertain',CASE WHEN event_id LIKE 'interaction:view:%' THEN $1::bytea ELSE $2::bytea END "
@@ -528,14 +535,32 @@ class PostgresSlackReceipts:
             return dict(row) if row is not None else None
 
     async def pending(self, *, max_attempts=None):
-        async with self._operation() as connection:
-            rows=await connection.fetch('SELECT r.event_id,o.raw_frame FROM maple_slack_receipts.requests r '
-                'JOIN maple_slack_receipts.observations o ON o.sequence=r.first_observation '
-                "WHERE r.state IN ('received','uncertain') AND ($1::int IS NULL OR r.attempt < $1) AND NOT EXISTS "
-                "(SELECT 1 FROM maple_slack_receipts.actions a WHERE a.source=r.event_id AND a.kind='subscription_limit') "
-                "AND NOT EXISTS (SELECT 1 FROM maple_slack_receipts.native_queue_inputs q "
-                "WHERE q.event_id=r.event_id AND q.attempt=r.attempt AND NOT q.refused) ORDER BY r.sequence", max_attempts)
-            return [(row['event_id'],bytes(row['raw_frame'])) for row in rows if self._belongs(row['raw_frame'])]
+        async for page in self.pending_pages(max_attempts=max_attempts):
+            return page
+        return []
+
+    async def pending_pages(self, *, max_attempts=None):
+        """Release the database between bounded pages, even when admission stalls."""
+        after = 0
+        while True:
+            async with self._operation() as connection:
+                rows = await connection.fetch("""
+                    SELECT r.sequence,r.event_id,o.raw_frame FROM maple_slack_receipts.requests r
+                    JOIN maple_slack_receipts.observations o ON o.sequence=r.first_observation
+                    WHERE r.state IN ('received','uncertain') AND ($1::int IS NULL OR r.attempt < $1)
+                      AND r.sequence>$2 AND NOT EXISTS (
+                        SELECT FROM maple_slack_receipts.actions a
+                        WHERE a.source=r.event_id AND a.kind='subscription_limit')
+                      AND NOT EXISTS (SELECT FROM maple_slack_receipts.native_queue_inputs q
+                        WHERE q.event_id=r.event_id AND q.attempt=r.attempt AND NOT q.refused)
+                    ORDER BY r.sequence LIMIT 100
+                """, max_attempts, after)
+            found = [(row['event_id'],bytes(row['raw_frame'])) for row in rows if self._belongs(row['raw_frame'])]
+            if found:
+                yield found
+            if len(rows) < 100:
+                return
+            after = rows[-1]['sequence']
 
     async def pending_user_chat(self):
         """Iterate one verified Slack user's pending receipts in bounded pages."""
@@ -682,7 +707,7 @@ class PostgresSlackReceipts:
             return await connection.fetchval("SELECT EXISTS(SELECT 1 FROM maple_slack_receipts.requests "
                                              "WHERE state IN ('inflight','uncertain'))")
 
-    async def begin(self,event_id,*,include_previous=False,max_attempts=None):
+    async def begin(self,event_id,*,include_previous=False,max_attempts=None,leased=False):
         identifier(event_id)
         if (type(include_previous) is not bool
                 or max_attempts is not None and (type(max_attempts) is not int or max_attempts<1)):
@@ -699,17 +724,19 @@ class PostgresSlackReceipts:
                 if max_attempts is not None and row['attempt']>=max_attempts:
                     raise RetryExhausted('Slack request retry limit reached')
                 attempt=await connection.fetchval("UPDATE maple_slack_receipts.requests SET state='inflight', "
-                    "attempt=attempt+1 WHERE event_id=$1 AND state IN ('received','uncertain') RETURNING attempt",event_id)
+                    "lease_until=CASE WHEN $2 THEN now()+interval '90 seconds' END, "
+                    "attempt=attempt+1 WHERE event_id=$1 AND state IN ('received','uncertain') RETURNING attempt",event_id,leased)
                 if attempt is None: raise StaleAttempt('No retryable Slack request is available')
                 return (attempt,previous) if include_previous else attempt
 
-    async def confirm(self,event_id,attempt):
+    async def confirm(self,event_id,attempt,*,leased=False):
         identifier(event_id)
         if type(attempt) is not int or attempt<=0: raise StaleAttempt('Slack request attempt is invalid')
         async with self._operation() as connection:
             await self._require_request(connection,event_id)
-            changed=await connection.fetchval("UPDATE maple_slack_receipts.requests SET state='confirmed' "
-                "WHERE event_id=$1 AND state IN ('inflight','uncertain') AND attempt=$2 RETURNING true",event_id,attempt)
+            changed=await connection.fetchval("UPDATE maple_slack_receipts.requests SET state='confirmed',lease_until=NULL "
+                "WHERE event_id=$1 AND state IN ('inflight','uncertain') AND attempt=$2 "
+                "AND (NOT $3 OR (state='inflight' AND lease_until>now())) RETURNING true",event_id,attempt,leased)
             if not changed: raise StaleAttempt('Slack request attempt is no longer current')
 
     async def uncertain(self,event_id,attempt):
@@ -717,8 +744,10 @@ class PostgresSlackReceipts:
         if type(attempt) is not int or attempt<=0: raise StaleAttempt('Slack request attempt is invalid')
         async with self._operation() as connection:
             await self._require_request(connection,event_id)
-            changed=await connection.fetchval("UPDATE maple_slack_receipts.requests SET state='uncertain' "
-                "WHERE event_id=$1 AND state='inflight' AND attempt=$2 RETURNING true",event_id,attempt)
+            changed=await connection.fetchval("UPDATE maple_slack_receipts.requests SET state='uncertain', "
+                "failure_due=CASE WHEN lease_until IS NOT NULL AND attempt >= $3 THEN now() END, lease_until=NULL "
+                "WHERE event_id=$1 AND state='inflight' AND attempt=$2 RETURNING true",
+                event_id,attempt,SLACK_DELIVERY_ATTEMPTS)
             if not changed: raise StaleAttempt('Slack request attempt is no longer current')
 
     async def defer(self,event_id,attempt,*,previous_state=None):

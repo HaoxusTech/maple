@@ -7,6 +7,7 @@ import re
 
 from .cancellation import finish_on_cancel
 
+SLACK_DELIVERY_ATTEMPTS = 4  # Initial attempt plus three retries.
 UNCERTAIN_ANSWER='The answer may or may not have reached the agent. Check its state before retrying.'
 UNCERTAIN_MODAL='The question form may or may not have opened. Check Slack before trying again.'
 

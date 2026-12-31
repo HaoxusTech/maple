@@ -71,7 +71,7 @@ class SessionLedgerPostgresTest(unittest.IsolatedAsyncioTestCase):
             GRANT USAGE ON ALL SEQUENCES IN SCHEMA maple_session_ledger TO "{self.role}";
             GRANT USAGE ON SCHEMA maple_slack_receipts TO "{self.role}";
             GRANT SELECT,INSERT ON ALL TABLES IN SCHEMA maple_slack_receipts TO "{self.role}";
-            GRANT UPDATE(state,attempt) ON maple_slack_receipts.requests TO "{self.role}";
+            GRANT UPDATE(state,attempt,lease_until,failure_due) ON maple_slack_receipts.requests TO "{self.role}";
             GRANT UPDATE(refused) ON maple_slack_receipts.native_queue_inputs TO "{self.role}";
             GRANT UPDATE(state,attempt) ON maple_slack_receipts.interactions TO "{self.role}";
             GRANT UPDATE(state,attempt,retry_after_ns,outcome) ON maple_slack_receipts.control_reply_delivery TO "{self.role}";

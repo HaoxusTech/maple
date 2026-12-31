@@ -530,11 +530,7 @@ class LocalGitTransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0][0],'skills/list')
         message, *context = calls[1][1]['input']
         self.assertEqual(message, {'type':'text','text':'original request'})
-        if Path('/opt/maple-source/.git').is_dir():
-            self.assertEqual(len(context), 1)
-            self.assertIn('/opt/maple-source', context[0]['text'])
-            self.assertIn('read-only', context[0]['text'])
-        elif Path('/opt/maple/maple').is_dir():
+        if Path('/opt/maple/maple').is_dir():
             self.assertEqual(len(context), 1)
             self.assertIn('/opt/maple', context[0]['text'])
         else:

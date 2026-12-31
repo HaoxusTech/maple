@@ -1,6 +1,8 @@
 """Assemble one verified user's InkBox runtime around a host-provisioned worker."""
 
-from contextlib import AsyncExitStack
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from weakref import WeakValueDictionary
 from dataclasses import dataclass
 import hashlib
 import json
@@ -29,7 +31,7 @@ from .session_ledger_postgres import PostgresSessionLedger
 from .skill_routes import skill_route_name
 from .slack_ingress import verified_email
 from .slack_reply_outbox_postgres import PostgresSlackReplyOutbox
-from .slack_reply_service import build_reply_service
+from .slack_reply_service import build_reply_service, reply_senders
 from .slack_terminal_handoff import terminal_entity
 from .web_read import WebReadRelay
 from .worker_audit_history import WorkerAuditHistoryRelay
@@ -251,6 +253,38 @@ class SharedUserRuntimeFactory:
         self.workspace_refresh=workspace_refresh
         self.workspace_refresh_fixture_remote=workspace_refresh_fixture_remote
         self.active={}; self.starting=set(); self.paths={}
+        self._reply_locks = WeakValueDictionary()
+        self._outboxes = {}
+
+    @asynccontextmanager
+    async def reply_outbox(self, principal, conversation):
+        """A live chat and its timers share the single PostgreSQL conversation lease."""
+        key = principal, conversation
+        lock = self._reply_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if key not in self._outboxes:
+                box = await PostgresSlackReplyOutbox.open(
+                    self.reply_secret, self.audit, principal=principal, conversation=conversation,
+                    team_id=self.team_id, bot_id=self.bot_id, allow_insecure_loopback_fixture=self.allow_loopback_fixture)
+                self._outboxes[key] = box, 0
+            box, count = self._outboxes[key]
+            self._outboxes[key] = box, count + 1
+        try:
+            yield box
+        finally:
+            async with lock:
+                _, count = self._outboxes[key]
+                if count == 1:
+                    del self._outboxes[key]
+                    await box.close()
+                else:
+                    self._outboxes[key] = box, count - 1
+
+    @asynccontextmanager
+    async def fixed_sender(self, scope):
+        async with self.reply_outbox(scope.principal, scope.conversation) as box:
+            yield reply_senders(self.audit, self.checkbox, self.checkbox, box, self.team_id,
+                                self.bot_token, self.reply_endpoint, self.allow_loopback_fixture)
 
     async def __call__(self,*,scope,principal,user_id,native_thread,defer_worker=False):
         email=verified_email(principal).casefold()
@@ -291,6 +325,17 @@ class SharedUserRuntimeFactory:
                     != {(item.owner.casefold(),item.repository.casefold()) for item in self.additional_skills_repositories}):
                 raise ValueError('Additional skills repositories and per-user sockets differ')
             configured_paths=paths.all_paths()
+            route = None
+            if conversation and paths.chat_model and paths.chat_model.parent.name == "models":
+                from .workspace_worktrees import principal_worktree_id
+                shared = paths.worker.parent.parent.parent / principal_worktree_id(principal)
+                route = paths.worker.parent.parent.name
+                if (not re.fullmatch("[a-f0-9]{32}", route)
+                        or paths.chat_model != shared / "models" / route
+                        or paths.composer != shared / "mw" / "composer.sock"):
+                    raise ValueError("Shared chat sockets must match the verified principal and conversation")
+                # Only the user-scoped listener is reusable. The relay remains unique.
+                configured_paths = tuple(p for p in configured_paths if p != paths.composer)
             resolved={Path(value).resolve() for value in configured_paths}
             if (len(resolved)!=len(configured_paths) or any(
                     left==right or left in right.parents or right in left.parents
@@ -318,10 +363,7 @@ class SharedUserRuntimeFactory:
                 conversation=conversation,
                 allow_insecure_loopback_fixture=self.allow_loopback_fixture)
             stack.push_async_callback(inbox.close)
-            outbox=await PostgresSlackReplyOutbox.open(self.reply_secret,self.audit,principal=principal,
-                conversation=conversation,
-                team_id=self.team_id,bot_id=self.bot_id,allow_insecure_loopback_fixture=self.allow_loopback_fixture)
-            stack.push_async_callback(outbox.close)
+            outbox = await stack.enter_async_context(self.reply_outbox(principal, conversation))
             worker=WorkerClient(paths.worker,self.audit,peer_uid=self.sandbox_uid)
             session=NativeSessionBinding(sessions,worker,principal=principal,
                                          team_id=self.team_id,user_id=user_id)
@@ -335,6 +377,8 @@ class SharedUserRuntimeFactory:
                 native_sessions=sessions,session_ledger=ledger,
                 enable_session_preservation=self.enable_session_preservation,enable_questions=self.enable_questions,
                 modal_endpoint=self.modal_endpoint,reaction_lifecycle=self.reaction_lifecycle)
+            if route:
+                slack.chat_route = {"relay": route}
             local_git=(LocalGitProposalRelay(self.audit,self.checkbox,self.checkbox,principal=principal,
                     session_resolver=session,peer_uid=self.sandbox_uid,repositories=self.local_git_repositories,
                     policy_path=self.local_git_policy,state_directory=self.local_git_quarantine)
@@ -441,7 +485,8 @@ class SharedUserRuntimeFactory:
                     session_resolver=session,peer_uid=self.sandbox_uid,github_outboxes=tuple(github_outboxes))
                     if self.enable_worker_history else None)
             slack.web_reader = web
-            if os.environ.get("MAPLE_IMAGE_MODEL"):
+            if (os.environ.get("MAPLE_IMAGE_MODEL") and
+                    os.environ.get("MAPLE_IMAGE_PRINCIPAL", principal) == principal):
                 slack.image_alias = os.environ["MAPLE_IMAGE_MODEL"]
                 slack.image_model = model
             slack.plugin_profiles = optional

@@ -1442,10 +1442,7 @@ class NativeSession(NativeAgent):
                     'Report any uncertainty. For one result covering several messages in this turn, '
                     'put their reply labels together before the result, including superseded requests. '
                     'Keep standing preferences in USER.md and reusable context in MEMORY.md.]')})
-            if Path('/opt/maple-source/.git').is_dir():
-                params['input'].append({'type':'text','text':
-                    '[Running Maple source and Git history: /opt/maple-source (read-only).]'})
-            elif Path('/opt/maple/maple').is_dir():
+            if Path('/opt/maple/maple').is_dir():
                 params['input'].append({'type':'text','text':(
                     '[Maple runtime source: inspect the installed Python files under /opt/maple '
                     'when asked how this build works. Use a separate development checkout for '

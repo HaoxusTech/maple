@@ -53,15 +53,23 @@ class Live:
     snapshot: Snapshot
     messages: dict = field(default_factory=dict)
     revision: int = 0
+    request_order: int = 0
     previews: dict = field(default_factory=dict)
     admission: asyncio.Lock = field(default_factory=asyncio.Lock)
     seen: deque = field(default_factory=lambda: deque(maxlen=64))
     updates: int = 0
+    labels: dict = field(default_factory=dict)
+
+    def progress(self):
+        data = {"updating": bool(self.updates or self.labels)}
+        if self.labels and (label := next(reversed(self.labels.values()))):
+            data["label"] = label
+        return data
 
     def payload(self):
         data = {"revision": self.revision, "report": self.snapshot.report}
-        if self.updates:
-            data["updating"] = True
+        if self.updates or self.labels:
+            data.update(self.progress())
         return data
 
     async def push(self, data):
@@ -116,6 +124,7 @@ class SlackViews:
         self.live = {}
         self.board_secret = secrets.token_bytes(32)
         self.tasks = set()
+        self.drawings = set()
         self.assets = {
             name: (Path(assets) / name).read_bytes() for name in ("index.html", "pane.css", "pane.js")
         }
@@ -141,21 +150,12 @@ class SlackViews:
         app.router.add_get("/view-stream/{key}", self.stream)
         app.on_shutdown.append(self.close)
 
-    async def from_turn(self, log, prior):
-        for key, call in reversed(log.calls.items()):
-            if key in prior:
-                continue
-            if call["name"] in ("holdings_update", "set_plugin") or (
-                call["name"] == "plugins" and log.results.get(key, {}).get("changed")
-            ):
-                return
-            if call["name"] == "view_render":
-                report = log.results.get(key, {}).get("report")
-                if valid_report(report):
-                    async with self.boards:
-                        await self._restore(log.scope)
-                        return self.prepare(log.scope, report, render_key=key)
-                return
+    async def from_render(self, log, key):
+        report = log.results[key].get("report")
+        if valid_report(report):
+            async with self.boards:
+                await self._restore(log.scope)
+                return self.prepare(log.scope, report, render_key=key)
 
     def prepare(self, scope, report, *, key=None, render_key=None):
         team, user, principal, channel, thread = scope
@@ -204,18 +204,56 @@ class SlackViews:
         saved = await view_history.latest(self.receipts, scope)
         if not saved:
             return
-        key, report, messages = saved
+        key, report, messages, thread, revision, order = saved
         if not valid_report(report) or key in self.live:
             return
-        snapshot = self.prepare((*scope[:-1], messages[-1][1]), report, key=key)
+        snapshot = self.prepare((*scope[:-1], thread), report, key=key)
         await self._make_room()
-        row = self.live[key] = Live(snapshot, revision=len(messages))
+        row = self.live[key] = Live(snapshot, revision=revision, request_order=order)
         row.messages.update(messages)
         return row
 
     async def _make_room(self):
         if len(self.live) >= 128:
             await self._drop(next(iter(self.live)))
+
+    def drawing(self, scope, describe):
+        """Follow the worker across turns without blocking it on the label."""
+        done = asyncio.Event()
+
+        async def follow():
+            async with self.boards:
+                row = await self._restore(scope)
+            if row is None or done.is_set():
+                return
+            row.labels[done] = None
+            try:
+                await row.push(row.progress())
+                try:
+                    label = await describe()
+                except Exception:
+                    # Progress still works if the optional model is unavailable.
+                    label = None
+                if label and not done.is_set() and next(reversed(row.labels)) is done:
+                    row.labels[done] = label
+                    await row.push(row.progress())
+                async with asyncio.timeout(600):
+                    await done.wait()
+            except TimeoutError:
+                pass
+            finally:
+                row.labels.pop(done)
+                await row.push(row.progress())
+
+        task = asyncio.create_task(follow())
+        self.drawings.add(task)
+        task.add_done_callback(self.drawings.discard)
+
+        def finish():
+            done.set()
+            if not task.done():
+                task.cancel()
+        return finish
 
     @asynccontextmanager
     async def updating(self, snapshot):
@@ -226,41 +264,71 @@ class SlackViews:
             return
         row.updates += 1
         try:
-            if row.updates == 1:
+            if row.updates == 1 and not row.labels:
                 await row.push({"updating": True})
             yield
         finally:
             row.updates -= 1
-            if not row.updates and self.live.get(snapshot.key) is row:
+            if not row.updates and not row.labels and self.live.get(snapshot.key) is row:
                 await row.push({"updating": False})
 
+    async def update(self, snapshot, log):
+        """Review a private board change without posting to Slack."""
+        intent = _encoded(dict(purpose="Update private Maple View board",
+                               scope=log.scope, board=snapshot.key, view_report=snapshot.report))
+
+        class Update:
+            async def execute(_, material):
+                applied = await self.publish(snapshot, None, log)
+                return _encoded({"updated": bool(applied)})
+
+        result = await Mediator(self.audit, self.loader, self.checkbox, Update()).handle(
+            principal=log.scope[2], request=intent)
+        return result.decision and json.loads(result.output)["updated"]
+
     async def publish(self, snapshot, ts, log=None):
-        # Called only after the reviewed Slack reply was confirmed.
+        # Only a confirmed first card establishes access. Later revisions
+        # use the original request order, never the worker completion time.
         async with self.boards:
             row = self.live.get(snapshot.key)
-            if row:
-                if row.snapshot.scope[:-1] != snapshot.scope[:-1]:
-                    raise ValueError("View scope mismatch")
-                if row.messages and tuple(map(int, ts.split("."))) <= tuple(
-                    map(int, next(reversed(row.messages)).split("."))
-                ):
-                    return
+            order = log.request_order if log else 0
+            if row is None:
+                if ts is None:
+                    return False
+                await self._make_room()
+                row = Live(snapshot)
+            if row.snapshot.scope[:-1] != snapshot.scope[:-1] or ts in row.messages:
+                return False
+            stale = order < row.request_order
+            if ts and row.messages and order == row.request_order:
+                stale = tuple(map(int, ts.split("."))) <= max(
+                    tuple(map(int, stamp.split("."))) for stamp in row.messages)
+            if stale and not ts:
+                return False
             if self.receipts is not None:
                 if log.scope != snapshot.scope or snapshot.render_key is None:
                     raise ValueError("Missing board provenance")
-                await log.append("view_published", ts,
-                                 {"board": snapshot.key, "render": snapshot.render_key})
-            if row is None:
-                await self._make_room()
-                row = Live(snapshot)
-            if len(row.messages) == 32:
-                del row.messages[next(iter(row.messages))]
-            row.messages[ts] = snapshot.scope[-1]
+                kind = "view_published" if ts else "view_revision"
+                receipt = {"board": snapshot.key}
+                if stale:
+                    kind = "view_card"
+                else:
+                    receipt.update(render=snapshot.render_key, request_order=order, revision=row.revision + 1)
+                if not await log.append(kind, ts or snapshot.render_key, receipt):
+                    return False
+            if ts:
+                if len(row.messages) == 32:
+                    del row.messages[next(iter(row.messages))]
+                row.messages[ts] = snapshot.scope[-1]
+                if stale:
+                    return True  # Keep access without replacing the newer report.
+            row.request_order = order
             row.snapshot = snapshot
             row.revision += 1
             self.live.pop(snapshot.key, None)
             self.live[snapshot.key] = row
         await row.push(row.payload())
+        return True
 
     async def revoke(self, key):
         async with self.boards:
@@ -293,9 +361,10 @@ class SlackViews:
                     await self._drop(key)
 
     async def close(self, app):
-        for task in self.tasks:
+        running = self.tasks | self.drawings
+        for task in running:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*running, return_exceptions=True)
         for key in list(self.live):
             await self._drop(key)
 

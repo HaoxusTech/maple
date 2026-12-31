@@ -101,7 +101,39 @@ try {
   };
   // Inspect exact published reports separately from the component fixtures.
   const reports = process.argv.slice(2);
-  if (reports.length) {
+  if (reports.length === 2 && process.env.MAPLE_VIEW_LABEL) {
+    // Replay real drawing payloads in one open pane. This is a component check.
+    const [before, after] = reports.map(file => JSON.parse(readFileSync(file,"utf8")));
+    await rpc(JSON.stringify({report:before}));
+    const p = await page(482);
+    await p.emulateMedia({reducedMotion:"reduce"});
+    const pane = await show(p, (await rpc("open")).url);
+    await checkLayers(p,pane);
+    await p.screenshot({path:out+"/before.png"});
+    const label = process.env.MAPLE_VIEW_LABEL;
+    await rpc(JSON.stringify({label}));
+    await pane.getByText(label,{exact:true}).waitFor({timeout:1000});
+    await p.screenshot({path:out+"/during.png"});
+    const reopened = await page(320);
+    await reopened.emulateMedia({reducedMotion:"reduce"});
+    const nextPane = await show(reopened, (await rpc("open")).url);
+    await nextPane.getByText(label,{exact:true}).waitFor();
+    await checkLayers(reopened,nextPane);
+    await reopened.screenshot({path:out+"/reopened.png"});
+    await rpc(JSON.stringify({report:after}));
+    await rpc("finished");
+    await pane.getByRole("heading",{name:after.title,exact:true}).waitFor();
+    await pane.locator("#progress").waitFor({state:"hidden"});
+    await checkLayers(p,pane);
+    await p.screenshot({path:out+"/after.png"});
+    await nextPane.getByRole("heading",{name:after.title,exact:true}).waitFor();
+    await nextPane.locator("#progress").waitFor({state:"hidden"});
+    await checkLayers(reopened,nextPane);
+    await reopened.screenshot({path:out+"/reopened-after.png"});
+    await reopened.close();
+    await p.close();
+    console.log("Both drawings visible in sequence without reopening");
+  } else if (reports.length) {
     for (const file of reports) {
       const report = JSON.parse(readFileSync(file, "utf8"));
       const label = basename(file, ".json");
@@ -154,14 +186,20 @@ async function runFixtures(page, show) {
   console.log("Worker boundary", boundary);
   assert.deepEqual(boundary, [true, "null", "undefined", "undefined", "undefined", "undefined"]);
   assert.equal((await rpc("attempts")).count, 0);
-  for (const fault of ["stuck", "later"]) {
-    await rpc(fault);
-    await gate.getByRole("heading", {name:fault, exact:true}).waitFor();
-    await stage.getByText(/couldn.t open/).waitFor({timeout:8000});
-    await gate.locator("#chart .summary").filter({hasText:"Summary stays visible."}).waitFor();
-    assert.ok(await gate.locator("#chart iframe").evaluate(f => f.offsetHeight < 100));
-    console.log(fault, "terminated with summary");
-  }
+  await rpc("stuck");
+  await gate.getByText(/Showing the previous chart/).waitFor({timeout:15000});
+  await gate.getByRole("heading", {name:"isolation", exact:true}).waitFor();
+  await stage.locator("canvas[data-ready]").waitFor();
+  console.log("Failed replacement retained the original foreground");
+  await rpc("later");
+  await gate.getByRole("heading", {name:"later", exact:true}).waitFor();
+  await gate.getByText(/The chart didn/).waitFor({timeout:18000});
+  await gate.locator("#chart .summary").filter({hasText:"Summary stays visible."}).waitFor();
+  const summary = gate.locator("#chart .summary");
+  const background = await summary.evaluate(s=>getComputedStyle(s).backgroundImage);
+  assert.ok(background.includes("rgb(17, 48, 51)") && background.includes("rgb(7, 18, 31)"));
+  await a.screenshot({path:out+"/late-failure.png"});
+  console.log("Late worker hang terminated with readable summary");
   await a.emulateMedia({reducedMotion:"reduce"});
   await rpc("drawing");
   await gate.getByRole("heading", {name:"The two paths meet"}).waitFor();
@@ -187,6 +225,18 @@ async function runFixtures(page, show) {
   await checkLayers(a, gate);
   await a.screenshot({path: out + "/drawing-mobile.png"});
   await a.setViewportSize({width: 482, height: 634});
+  const began = Date.now();
+  await rpc(JSON.stringify({label:"Comparing the two routes"}));
+  await gate.locator("#progress").waitFor({timeout:1000});
+  console.log("Status visible in fixture", Date.now()-began, "ms");
+  await gate.getByText("Comparing the two routes").waitFor();
+  for (const width of [482,320]) {
+    await a.setViewportSize({width,height:634});
+    await a.screenshot({path:out+"/progress-"+width+".png"});
+  }
+  await a.setViewportSize({width:482,height:634});
+  await rpc("finished");
+  await gate.locator("#progress").waitFor({state:"hidden"});
   await rpc("update");
   await gate.getByText("$134.50 loss in 20 sessions").waitFor();
   assert.equal(await gate.locator("iframe").count(), 0);

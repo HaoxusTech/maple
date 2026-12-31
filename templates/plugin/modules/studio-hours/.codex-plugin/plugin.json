@@ -1,0 +1,6 @@
+{
+  "name": "studio-hours",
+  "version": "1.0.0",
+  "description": "Look up the weekly opening hours of the fictional Willow Street Studio.",
+  "skills": "./skills/"
+}

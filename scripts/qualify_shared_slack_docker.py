@@ -1,7 +1,8 @@
 """Exercise shared Slack entry point with real Codex containers and PostgreSQL.
 
 Slack and user messages are loopback fixtures. MAPLE_TEST_ACTIONS uses an
-existing governed model relay for real inference with disposable user data. An optional
+existing governed model relay for real inference with disposable user data,
+except load and load-hold which simulate both endpoints for repeatable timing. An optional
 mode uses a real governance agent and approved public requirements. Docker
 containers and databases are disposable; pinned packages and persona are read-only.
 """
@@ -234,6 +235,13 @@ async def main():
     layout=names(deployment); workspace=namespace+'-workspace'
     principals=(('alice@example.org','U1'),('bob@example.org','U2'))
     from maple.workspace_worktrees import principal_worktree_id
+    load = actions in ("load", "load-hold")
+    hold = actions == "load-hold"
+    if load:
+        principals += tuple((f"user{i}@example.org", f"U{i}") for i in range(3, 11))
+        thread_roots = ()
+        print("LOAD_NAMESPACE", namespace, flush=True)
+    identities = {user: email for email, user in principals}
     homes=[namespace+'-'+principal_worktree_id(email)+'-home' for email,_ in principals]
     existing=set(docker('volume','ls','--format','{{.Name}}').splitlines())
     if existing.intersection([workspace,*homes]) or docker('ps','-a','--filter','name='+namespace,'--format','{{.ID}}'):
@@ -310,7 +318,7 @@ async def main():
             async def identity(request):
                 user=(await request.post())['user']
                 return web.json_response({'ok':True,'user':{'id':user,'team_id':'T1','is_email_confirmed':True,'tz':'America/Toronto',
-                    'profile':{'email':{'U1':'alice@example.org','U2':'bob@example.org'}[user]}}})
+                    'profile':{'email':identities[user]}}})
             async def open_socket(request):
                 return web.json_response({'ok':True,'url':f'ws://127.0.0.1:{port}/socket'})
             async def socket_peer(request):
@@ -383,7 +391,38 @@ async def main():
                 modals[trigger]=view
                 return web.json_response({'ok':True,'view':view})
             failures = set()
+            worker_count = 0
+            full = asyncio.Event()
+
             async def model(request):
+                nonlocal worker_count
+                if load:
+                    data = await request.json()
+                    if any(tool.get("name") == "say" for tool in data.get("tools", [])):
+                        print("CHAT", time.time(), flush=True)
+                        context = json.loads(data["input"][0]["content"])
+                        if context["current_event"] == "worker_outcome":
+                            events = function_events("say", "done", {"content": "The list is empty."})
+                        else:
+                            await asyncio.sleep(1)
+                            args = dict(task=data["input"][1]["content"], effort="low", confirmation="I'll check.")
+                            if hold and size == 10 and args["task"] == later:
+                                args["delay_seconds"] = 3
+                            events = function_events("delegate", "lookup", args)
+                    else:
+                        worker_count += 1
+                        if worker_count == 5:
+                            full.set()
+                        try:
+                            if hold and size == 10 and not unblock_load.is_set():
+                                await asyncio.wait_for(unblock_load.wait(), 165)
+                            else:
+                                await asyncio.sleep(4)
+                        finally:
+                            worker_count -= 1
+                        events = response_events("The list is empty.")
+                    raw = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+                    return web.Response(text=raw, content_type="text/event-stream")
                 if actions:
                     from maple.model_relay import ModelRelayClient
                     stream = ModelRelayClient("/relay/model.sock")
@@ -731,6 +770,38 @@ async def main():
                     args.approved_skills_uid = 0
             stop=asyncio.Event(); service=asyncio.create_task(run(args,stop))
             await wait_for(lambda:len(connected)>=1)
+            if load:
+                later = "In a few seconds, can you check whether there's anything on my shopping list?"
+                for wave, size in enumerate((1, 5, 10, 10, 10)):
+                    unblock_load = asyncio.Event()
+                    full.clear()
+                    starts = {}
+                    for i in range(size):
+                        user = principals[i][1]
+                        stamp = f"{123 + wave}.{i + 1:02}"
+                        starts["D"+user, stamp] = time.time()
+                        await socket_frames.put(frame(user, "D"+user, f"Ev{wave}X{i}", stamp,
+                            later if hold and size == 10 and i == 0 else "Did I put anything on my shopping list?"))
+                    print("START", wave, size, time.time(), flush=True)
+                    if hold and size == 10:
+                        await wait_for(full.is_set, seconds=150)
+                        print("FULL", wave, time.time(), flush=True)
+                        await asyncio.sleep(85)
+                        print("RELEASE", wave, time.time(), flush=True)
+                        unblock_load.set()
+                    await wait_for(lambda: all((ch, ts, "The list is empty.") in posted
+                                               for ch, ts in starts), seconds=165)
+                    deliveries = []
+                    for (ch, ts), start in starts.items():
+                        if [text for c,t,text in posted if (c,t)==(ch,ts)] != ["I'll check.", "The list is empty."]:
+                            raise AssertionError("Unexpected delivery count or order")
+                        deliveries.append([ch, start, time.time() - time.monotonic()
+                                           + posted_at[ch, ts, "The list is empty."]])
+                    print("DRAIN", wave, json.dumps(deliveries), flush=True)
+                    await asyncio.sleep(88 if hold and size == 10 else 8)
+                if len(posted) != 72:
+                    raise AssertionError("Duplicate or misrouted reply")
+                return
             if actions:
                 cases = {
                     "base": [
@@ -2056,6 +2127,22 @@ async def main():
                 key=DockerUserSandbox._runtime_key(email,SlackConversation('DU1',stamp))
                 expected_names.update(f'{namespace}-{key}-{role}' for role in roles)
                 conversation_volumes[f'{namespace}-{key}-conversation']=principal_worktree_id(email)
+        if load:
+            for email, user in principals:
+                key = principal_worktree_id(email)
+                expected_names.add(f"{namespace}-{key}-mw")
+                for wave in range(5):
+                    stamp = f"{123+wave}.{int(user[1:]):02}"
+                    cid = DockerUserSandbox._runtime_key(email, SlackConversation("D"+user, stamp))
+                    expected_names.update(f"{namespace}-{cid}-{role}" for role in roles)
+                    conversation_volumes[f"{namespace}-{cid}-conversation"] = key
+                system = f"{namespace}-{key}-system"
+                if docker("volume","ls","-q","--filter","name="+system) == system:
+                    labels = json.loads(docker("volume","inspect",system))[0]["Labels"]
+                    if (labels.get("maple.deployment"),labels.get("maple.principal"),labels.get("maple.role")) != (
+                            namespace, key, "worker-system"):
+                        raise RuntimeError("Fixture system volume ownership changed")
+                    docker("volume","rm",system)
         for container in docker('ps','-a','--filter','label=maple.deployment='+namespace,'--format','{{.ID}}').splitlines():
             info=json.loads(docker('inspect',container))[0]
             if ((info['Config'].get('Labels') or {}).get('maple.deployment')!=namespace

@@ -4,22 +4,30 @@ import json
 import secrets
 
 
-async def latest(receipts, scope):
+async def latest(receipts, scope, *, description_only=False):
     """Recover the DM board but bind each message to its own original thread."""
     async with receipts._operation(cancel_safe=True) as db:
         row = await db.fetchrow("""
-            WITH recent AS (
-              SELECT sequence, thread, source, key, payload
-              FROM maple_slack_receipts.actions
-              WHERE (team,person,principal,channel)=($1,$2,$3,$4)
-                AND kind='view_published'
-              ORDER BY key::numeric DESC LIMIT 32
+            WITH events AS (
+                SELECT sequence, thread, source, key, payload, kind
+                FROM maple_slack_receipts.actions
+                WHERE (team,person,principal,channel)=($1,$2,$3,$4)
+                  AND kind IN ('view_published','view_revision','view_card')
+            ), latest AS (
+                SELECT * FROM events WHERE kind != 'view_card' ORDER BY sequence DESC LIMIT 1
             )
-            SELECT p.payload->>'board' AS board, r.payload->'report' AS report,
-                   ARRAY(SELECT ARRAY[key,thread] FROM recent
-                         WHERE payload->>'board'=p.payload->>'board'
-                         ORDER BY key::numeric) AS messages
-            FROM (SELECT * FROM recent ORDER BY key::numeric DESC LIMIT 1) p
+            SELECT p.payload->>'board' AS board, CASE WHEN $5 THEN
+                       jsonb_build_object('title', r.payload->'report'->>'title',
+                                          'summary', r.payload->'report'->>'summary')
+                   ELSE r.payload->'report' END AS report,
+                   p.thread, p.payload->>'request_order' AS request_order,
+                   p.payload->>'revision' AS revision,
+                   CASE WHEN NOT $5 THEN ARRAY(SELECT ARRAY[key,thread] FROM (
+                       SELECT key,thread,sequence FROM events
+                       WHERE kind IN ('view_published','view_card') AND payload->>'board'=p.payload->>'board'
+                       ORDER BY sequence DESC LIMIT 32
+                   ) cards ORDER BY sequence) END AS messages
+            FROM latest p
             JOIN maple_slack_receipts.actions r
               ON (r.team,r.person,r.principal,r.channel)=($1,$2,$3,$4)
              AND r.thread=p.thread AND r.source=p.source
@@ -30,9 +38,12 @@ async def latest(receipts, scope):
                 AND v.kind='view_revoked' AND v.sequence > r.sequence
                 AND (v.key='' OR v.key=p.payload->>'board')
             )
-            """, *scope[:-1])
+            """, *scope[:-1], description_only)
     if row and row["report"]:
-        return row["board"], json.loads(row["report"]), row["messages"]
+        if description_only:
+            return json.loads(row["report"])
+        return (row["board"], json.loads(row["report"]), row["messages"], row["thread"],
+                int(row["revision"] or len(row["messages"])), int(row["request_order"] or 0))
 
 
 async def revoke(receipts, team, *, principal=None, key=None):

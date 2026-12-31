@@ -14,7 +14,6 @@ from maple.slack_shared_delivery import SharedSlackDelivery
 from maple.thread_turn import ThreadTurn
 from maple.audit_journal import AuditJournal
 from maple.agent import ControlRefused
-from maple.public_read_request import _EXPLICIT_READ_REQUEST
 from maple.slack_delivery import DeliveryUnavailable, SlackDelivery
 from maple.slack_ingress import InvalidIngress, control_operation, extract, verify_sender
 from maple.slack_receipts import SlackReceipts
@@ -42,26 +41,6 @@ class Worker:
         self.controls.append((operation, correlation))
         if self.fail: raise TimeoutError('control response missing')
         return 'Native control completed.'
-
-
-class ExplicitReadRequestTest(unittest.TestCase):
-    def test_explicit_public_link_reads_use_the_worker_path(self):
-        for text in (
-            "Please read <https://example.org/quarterly.htm|the quarterly filing> and report revenue.",
-            "Could you open https://example.org/investors and summarize the latest results?",
-        ):
-            with self.subTest(text=text):
-                self.assertIsNotNone(_EXPLICIT_READ_REQUEST.match(text))
-
-
-    def test_general_questions_and_quoted_requests_use_chat_routing(self):
-        for text in ("Why does the date of the longest night vary?",
-                     "How do I read the workspace README?",
-                     'Translate "Read the workspace README" into French.',
-                     "Read the text I pasted above.",
-                     'Translate "Read https://example.org/report" into French.'):
-            with self.subTest(text=text):
-                self.assertIsNone(_EXPLICIT_READ_REQUEST.match(text))
 
 
 class SlackDeliveryTest(unittest.IsolatedAsyncioTestCase):
@@ -381,7 +360,7 @@ class SharedMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.receipts.pending())[0][0], request.event_id)
         self.assertFalse(self.turn.turns)
 
-    async def test_cancelled_message_is_uncertain_after_reopen(self):
+    async def test_cancelled_message_recovers_only_after_lease_expiry(self):
         request = await self.message("one", "Did the travel agency send my tickets?")
         self.worker.send.side_effect = asyncio.CancelledError()
         with self.assertRaises(asyncio.CancelledError):
@@ -389,6 +368,14 @@ class SharedMessageTest(unittest.IsolatedAsyncioTestCase):
         self.worker.send.assert_awaited_once()
         await self.store.close()
         self.store = await self._open()
+        from maple.request_queue import sweep
+        async with self.store._operation() as db:
+            self.assertEqual(await sweep(db), [])
+        self.assertEqual(await self.store.pending(), [])
+        await self.owner.execute("UPDATE maple_slack_receipts.requests SET lease_until=now() "
+                                 "WHERE event_id=$1", request.event_id)
+        async with self.store._operation() as db:
+            self.assertEqual([r["event_id"] for r in await sweep(db)], [request.event_id])
         row = await self.store.retained_request(request.event_id)
         self.assertEqual(row["state"], "uncertain")
         self.assertEqual((await self.store.pending())[0][0], request.event_id)

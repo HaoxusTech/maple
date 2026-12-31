@@ -32,6 +32,59 @@ def call(index, name="say", **args):
 
 
 class ActionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_last_recovery_callback_only_reports_the_outcome(self):
+        with tempfile.TemporaryDirectory() as home:
+            log = Log()
+            async def model(event, inputs, tools):
+                self.assertEqual([tool["name"] for tool in tools], ["say"])
+                self.assertEqual(set(tools[0]["parameters"]["properties"]), {"content", "silent"})
+                return [call(1, content="Sorry, I couldn't save the date. Please check your calendar for now.")]
+
+            await converse(dict(source="occurrence:4", history=[], text="Remember my book club.",
+                                scheduled_occurrence=True, scheduled_work={"final_attempt": True},
+                                worker={"turn": {"status": "failed"}, "answer": None}),
+                           log, model, home=home, plugins=[],
+                           records=Records(Path(__file__).parents[1] / "config/plugin-manifest.json", home, []))
+            self.assertEqual([name for name, _ in log.effects], ["say"])
+
+    async def test_interrupted_note_commit_reports_uncertainty_to_chat(self):
+        with tempfile.TemporaryDirectory() as home:
+            notes = PrivateNotes(home)
+            notes.save("USER.md", "I play guitar.", "")
+            (notes.repo / ".git/index.lock").touch()
+            log = Log()
+            content = "I play guitar and take drum lessons on Tuesdays."
+
+            async def model(event, inputs, tools):
+                if log.results:
+                    self.assertTrue(json.loads(inputs[-1]["output"])["uncertain"])
+                    return [call(2, content="I’ll check whether that was saved.")]
+                return [call(1, "note", information={"file": "USER.md", "content": content})]
+
+            await converse(dict(source="event:drums", history=[], text="Please remember my Tuesday drum lessons."),
+                           log, model, home=home, plugins=[],
+                           records=Records(Path(__file__).parents[1] / "config/plugin-manifest.json", home, []))
+            self.assertTrue(log.results["test-1"]["uncertain"])
+            self.assertEqual(notes.read("USER.md"), "I play guitar.")
+            self.assertEqual((notes.repo / "USER.md").read_text(), content)
+
+    async def test_drawing_precedes_publication(self):
+        class Board(dict):
+            def actions(self):
+                return {"view_render": Action("Publish a drawing", schema())}
+
+        with tempfile.TemporaryDirectory() as home:
+            for drawing in (True, False):
+                async def model(source, inputs, tools):
+                    offered = {tool["name"] for tool in tools}
+                    self.assertEqual("prepare_view" in offered, drawing)
+                    self.assertEqual("view_render" in offered, not drawing)
+                    return [call(1, content="Here is the comparison.")]
+
+                await converse(dict(source="event:view", history=[], text="Can you show me how they compare?",
+                                    live_view=drawing, view_pane=True),
+                               Log(), model, home=home, plugins=[], records=Board())
+
     async def test_forgetting_the_last_preference_clears_only_the_selected_note(self):
         with tempfile.TemporaryDirectory() as home:
             catalog = Path(home) / "catalog.json"
@@ -184,6 +237,8 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_drawing_available(log, done, {"research"}))
         self.assertFalse(_drawing_available(log, done, {"other"}))
         self.assertFalse(_drawing_available(log, dict(turn=dict(turn_id="other", status="completed")), {}))
+        log.calls["a"] = dict(name="steer")
+        self.assertFalse(_drawing_available(log, done, {"research"}, {"research"}))
         log.calls["b"] = dict(name="prepare_view")
         log.results["b"] = dict(accepted=True, turn="drawing")
         self.assertFalse(_drawing_available(log, done, {}))
@@ -461,7 +516,8 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as home:
             catalog = Path(home) / "catalog.json"
             catalog.write_text("[]")
-            event = dict(source="event:original",text="Tell me each week.",history=[
+            event = dict(source="event:original",text="Tell me each week.",
+                         current_board={"title": "Attendance", "summary": "May had 12 attendees."}, history=[
                 {"user":{"text":"Tell me each week."}},
                 {"action":{"name":"delegate"}},
                 {"maple":{"text":"I’ll check every week."}},
@@ -472,6 +528,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(inputs),2)
                 context = json.loads(inputs[0]["content"])
                 self.assertNotIn("worker",context)
+                self.assertEqual(context["current_private_board"], event["current_board"])
                 self.assertEqual(context["visible_thread"], [dict(event["history"][i], order=i) for i in (0,2,4)])
                 self.assertEqual(context["activity"], [dict(event["history"][i], order=i) for i in (1,3)])
                 self.assertEqual(json.loads(inputs[-1]["content"]),dict(

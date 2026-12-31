@@ -11,6 +11,8 @@ _TABLE = "maple_slack_receipts.actions"
 
 
 class ActionLog:
+    on_render = None
+
     def __init__(self, receipts, request, principal, audit):
         if not (request.user_id == receipts.user_id and request.team_id == receipts.team_id
                 and principal == receipts.principal and request.thread_ts):
@@ -26,6 +28,7 @@ class ActionLog:
         self.dispositions = set()
         self.observations = {}
         self.occurrence = {}
+        self.request_order = 0
 
     async def append(self, kind, key, payload):
         async with self.receipts._operation() as db:
@@ -42,6 +45,8 @@ class ActionLog:
                 *self.scope, self.source, kind, key, raw)
 
     async def record(self, sequence, kind, key, payload):
+        if kind in ("schedule", "advance") and payload.get("due"):
+            self.receipts.schedule_changed.set()
         await self.audit.record("maple_action_" + kind, json.dumps({
             "scope": self.scope, "source": self.source, "sequence": sequence,
             "key": key, "payload": payload}, ensure_ascii=False).encode())
@@ -58,6 +63,8 @@ class ActionLog:
             data = json.loads(row["payload"])
             kind, key = row["kind"], row["key"]
             if row["source"] == self.source:
+                if kind in ("user", "occurrence"):
+                    self.request_order = row["sequence"]
                 if kind in ("maple", "silent", "undelivered"):
                     self.dispositions.add(data.get("observation"))
                 if kind == "worker":
@@ -72,6 +79,12 @@ class ActionLog:
                 self._received.setdefault(data["session"], set()).update(data["context"])
             if kind in ("user", "worker", "maple", "result", "action"):
                 self._context[row["sequence"]] = {"source": row["source"], kind: data}
+        # Join the later native turn to its durable admission without rewriting history.
+        for row in rows:
+            if row["kind"] == "forwarded" and row["source"] == self.source:
+                result = self.results.get(row["key"], {})
+                if result.get("queued"):
+                    result.update(json.loads(row["payload"]))
         self.remaining = LIMIT - len(self.calls)
         return list(self._context.values())
 
@@ -92,11 +105,21 @@ class ActionLog:
             return {"error": "Check the date range and time zone."}
         async with self.receipts._operation() as db:
             rows = await db.fetch(f"""
-                SELECT sequence, recorded_at, source, kind, payload FROM {_TABLE}
+                SELECT sequence, recorded_at, source, kind, payload,
+                       CASE WHEN kind IN ('view_published','view_revision') THEN (
+                           SELECT jsonb_build_object('title', r.payload->'report'->>'title',
+                                                     'summary', r.payload->'report'->>'summary')
+                           FROM {_TABLE} r
+                           WHERE (r.team,r.person,r.principal,r.channel,r.thread,r.source)
+                               = (a.team,a.person,a.principal,a.channel,a.thread,a.source)
+                             AND r.kind='result' AND r.key=a.payload->>'render'
+                       ) END AS board_description
+                FROM {_TABLE} a
                 WHERE (team,person,principal,channel)=($1,$2,$3,$4)
                   AND recorded_at >= $5 AND recorded_at < $6
                   AND ($7::bigint IS NULL OR sequence < $7)
-                  AND (kind IN ('user','schedule','occurrence','maple','undelivered','advance')
+                  AND (kind IN ('user','schedule','occurrence','maple','undelivered','advance',
+                                  'view_published','view_revision')
                        OR (kind='worker' AND payload ? 'saved_result')
                        OR (kind='result' AND (payload @> '{{"cancelled":true}}' OR payload ? 'skipped_due')))
                 ORDER BY sequence DESC LIMIT 33
@@ -107,15 +130,20 @@ class ActionLog:
             body = json.loads(row["payload"])
             item = dict(at=row["recorded_at"].astimezone(tz).isoformat(), source=row["source"],
                         kind="delivered" if kind == "maple" else kind)
-            if kind == "worker":
+            if kind in ("view_published", "view_revision"):
+                item["kind"] = "board_updated"
+                if row["board_description"]:
+                    item.update(json.loads(row["board_description"]))
+            elif kind == "worker":
                 item.update(kind="saved_result", check=body["saved_result"])
             elif kind == "result":
                 item.update({k: body[k] for k in ("cancelled", "skipped_due") if k in body})
             elif kind in ("schedule", "advance"):
+                item.update({k: body[k] for k in ("attempt", "expired", "expires_at") if k in body})
                 item.update(action=body.get("action"), due=body.get("due"),
                             text=body.get("args", {}).get("content") or body.get("args", {}).get("task"))
             else:
-                item.update({k: body[k] for k in ("text", "origin", "due", "fidelity", "uncertain") if k in body})
+                item.update({k: body[k] for k in ("text", "origin", "due", "fidelity", "file_type", "uncertain", "attempt", "final_attempt") if k in body})
             items.append(item)
         return {"activity": items, "next": rows[31]["sequence"] if len(rows) > 32 else None}
 
@@ -155,6 +183,9 @@ class ActionLog:
                           WHEN w.payload->'turn'->>'status' IN ('failed','interrupted')
                             THEN 'failed'
                           WHEN w.sequence IS NOT NULL THEN 'needs_verification'
+                          WHEN q.state='queued' THEN 'waiting'
+                          WHEN q.state IN ('cancelled','dead') THEN 'failed'
+                          WHEN q.state IN ('uncertain','done') THEN 'needs_verification'
                           WHEN r.payload @> '{{"delivery_failed":true}}'
                             OR r.payload @> '{{"uncertain":true}}' THEN 'needs_verification'
                           WHEN r.payload @> '{{"skipped":true}}' THEN 'skipped'
@@ -179,8 +210,14 @@ class ActionLog:
                     FROM events a
                     LEFT JOIN latest s ON s.source=a.source AND s.key=a.key
                     LEFT JOIN events r ON r.source=a.source AND r.kind='result' AND r.key=a.key
+                    LEFT JOIN maple_task_queue.tasks q
+                      ON (q.team,q.person,q.principal,q.channel,q.thread,q.source)
+                       = ($1,$2,$3,$4,$5,a.source)
+                      AND q.id = CASE WHEN jsonb_typeof(r.payload->'queued')='number'
+                                      THEN (r.payload->>'queued')::bigint END
                     LEFT JOIN events f ON f.source=a.source AND f.kind='forwarded'
-                        AND f.key=a.source AND r.payload @> '{{"pending":true}}'
+                        AND ((f.key=a.source AND r.payload @> '{{"pending":true}}') OR
+                             f.key=q.key)
                     LEFT JOIN LATERAL (
                         SELECT sequence,payload FROM {_TABLE}
                         WHERE {_SCOPE} AND kind='worker' AND sequence>a.sequence
@@ -235,8 +272,10 @@ class ActionLog:
             raise ValueError("Unreserved action")
         if not await self.append("result", key, result):
             raise RuntimeError("Already recorded an outcome")
-        self.active.pop(key)
+        call = self.active.pop(key)
         self.results[key] = result
+        if self.on_render and call["name"] == "view_render" and result.get("report"):
+            return await self.on_render(key)
 
 
 async def saved_completions(receipts):
@@ -281,6 +320,6 @@ async def quiet_requests(receipts):
                   WHERE (a.team,a.person,a.principal,a.channel,a.thread) =
                         (b.team,b.person,b.principal,b.channel,b.thread)
                     AND b.sequence>a.sequence AND b.kind IN ('user','retro','forwarded'))
-            ORDER BY a.sequence
+            ORDER BY a.sequence LIMIT 100
         """, receipts.team_id)
     return [(row["source"], bytes(row["raw_frame"])) for row in rows]

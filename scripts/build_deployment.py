@@ -27,8 +27,15 @@ def build(image):
         subprocess.run(['git', '-C', str(checkout), '-c', 'core.autocrlf=false',
                         'checkout', '--quiet', '--detach', head], check=True)
         bundle.rename(checkout / bundle.name)
-        subprocess.run(['docker', 'build', '--target', 'deployment', '--tag', image,
-                        '--build-arg', 'MAPLE_REVISION=' + head, str(checkout)], check=True)
+        common = ['docker', 'build', '--build-arg', 'MAPLE_REVISION=' + head]
+        iid = context / 'sandbox.id'
+        subprocess.run([*common, '--target', 'sandbox', '--tag', 'maple-sandbox:' + head,
+                        '--iidfile', str(iid), str(checkout)], check=True)
+        sandbox = iid.read_text().strip()
+        subprocess.run([*common, '--target', 'deployment', '--tag', image,
+                        '--build-arg', 'MAPLE_SANDBOX_IMAGE=' + sandbox, str(checkout)], check=True)
+        print('Sandbox image:', sandbox)
+        return sandbox
 
 
 if __name__ == '__main__':

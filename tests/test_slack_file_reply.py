@@ -13,7 +13,7 @@ from aiohttp import web
 
 from maple.audit_latch import AuditLatch
 from maple.mediation import EffectNotApplied, EffectUncertain
-from maple.slack_file_reply import SlackFileReply, file_preview
+from maple.slack_file_reply import SlackFileReply, file_preview, share_attachment
 from maple.slack_workspace_attachment import ATTACHMENT_REPLY
 from maple.slack_presentation import MAX_RESPONSE_BYTES, needs_file, needs_safe_fallback, response_fits, visible_length
 from maple.slack_ingress import SlackRequest
@@ -35,7 +35,8 @@ class SlackFilePresentationTest(unittest.TestCase):
     def test_unicode_preview_keeps_readable_text_and_excludes_expanding_emoji(self):
         text='Bonjour à tous — prêt 🙂 ' * 100
         preview=file_preview(text)
-        self.assertIn('Bonjour à tous',preview)
+        self.assertIn('Bonjour à tous — prêt',preview)
+        self.assertIn('3–8% isn’t 38%。', file_preview('3–8% isn’t 38%。' * 120))
         self.assertNotIn('🙂',preview)
         self.assertIn('full response attached',preview)
         self.assertLessEqual(visible_length(preview),1024)
@@ -59,6 +60,9 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
         self.outbox = Associations(); self.requests = []; self.shared = {}; self.uploads = {}
         self.fail_upload = False; self.lose_share_response = False; self.wrong_thread = False
         self.bad_upload_url = False
+        self.image_info = {}
+        self.pending_reads = 0
+        self.pending_size = False
         self.filename = 'maple-response.txt'
         self.preview = file_preview('Full answer: ' + '🙂' * 1100)
 
@@ -90,11 +94,16 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
 
         async def info(request):
             file_id = request.query['file']; self.requests.append(('info', file_id))
+            if self.pending_reads:
+                self.pending_reads -= 1
+                return web.json_response({'ok': True, 'file': {'id': file_id, 'shares': {}}})
             shared = self.shared.get(file_id)
             if shared is None: return web.json_response({'ok': False, 'error': 'file_not_found'})
+            size = None if self.pending_size else len(self.uploads[file_id])
+            self.pending_size = False
             thread = '999.99' if self.wrong_thread else shared['thread']
             return web.json_response({'ok': True, 'file': {'id': file_id, 'name': self.filename,
-                'size': len(self.uploads[file_id]), 'shares': {'private': {
+                'size': size, **self.image_info, 'shares': {'private': {
                 shared['channel']: [{'ts': shared['ts'], 'thread_ts': thread}]}}}})
 
         app = web.Application()
@@ -150,6 +159,11 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('temporary-secret', repr(self.writer.rows))
         self.assertNotIn('xoxb-fixture-secret', repr(self.writer.rows))
 
+    async def test_waits_for_thread_metadata_without_reposting(self):
+        self.pending_reads = 1
+        self.assertEqual((await self.post())['thread'], 'confirmed')
+        self.assertEqual([op for op, _ in self.requests], ['get_url', 'upload', 'complete', 'info', 'info'])
+
     async def test_ambiguous_completion_recovers_by_file_id_without_reposting(self):
         self.lose_share_response = True
         with self.assertRaises(EffectUncertain): await self.post()
@@ -163,7 +177,13 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
 
         self.filename = 'image.jpeg'
         self.preview = ATTACHMENT_REPLY
-        raw = b"\xff\xd8\xff" + bytes(MAX_IMAGE - 5) + b"\xff\xd9"
+        from io import BytesIO
+        from PIL import Image
+        stream = BytesIO()
+        Image.new("RGB", (8, 8)).save(stream, format="JPEG")
+        jpeg = stream.getvalue()
+        # JPEG allows fill bytes before a marker.
+        raw = jpeg[:2] + b"\xff" * (MAX_IMAGE - len(jpeg)) + jpeg[2:]
         async def share(image):
             return await self.reply.post(request=self.request, principal='owner@example.org',
                 text=self.preview, preview=self.preview, job_id=self.job_id,
@@ -180,8 +200,80 @@ class SlackFileReplyTest(unittest.IsolatedAsyncioTestCase):
                                       raw_base64=audit._b64(nested)))
         self.assertLessEqual(len(envelope), audit._AUDIT_LIMIT)
 
-    async def test_saved_html_retries_with_its_original_filename_and_bytes(self):
-        self.filename = 'holding history.html'
+    async def test_generated_file_binds_request_and_returns_only_confirmed_delivery(self):
+        self.filename = "My list.csv"
+        self.pending_size = True
+        self.preview = ATTACHMENT_REPLY
+        data = b"item,count\ntent,1\n"
+        worker = AsyncMock(return_value=(self.filename, data))
+        turn = SimpleNamespace(service=SimpleNamespace(file_sender=self.reply), session="current",
+            receipts=SimpleNamespace(message_id=AsyncMock(return_value="u-0042")),
+            delivery=SimpleNamespace(worker=SimpleNamespace(workspace_attachment=worker)),
+            principal="owner@example.org")
+        result = await ThreadTurn.share_generated(turn, self.request, "send")
+        self.assertTrue(result["delivered"])
+        self.assertEqual(result["file_type"], "csv")
+        self.assertEqual([op for op, _ in self.requests].count("info"), 2)
+        self.assertEqual(self.uploads["F1"], data)
+        turn.receipts.message_id.assert_awaited_once_with(self.request.event_id)
+        self.assertEqual(worker.await_args.args[0], "u-0042")
+        self.assertEqual(worker.await_args.kwargs, {"expected_session":"current", "generated":True})
+
+    async def test_unknown_attachment_delivery_is_not_reposted(self):
+        self.filename = "list.csv"
+        self.preview = ATTACHMENT_REPLY
+        self.lose_share_response = True
+        service = SimpleNamespace(file_sender=self.reply)
+        args = service, self.request, "owner@example.org", "send", (self.filename, b"item,count")
+        self.assertTrue((await share_attachment(*args))["uncertain"])
+        self.assertTrue((await share_attachment(*args))["delivered"])
+        self.assertEqual([op for op, _ in self.requests].count("complete"), 1)
+
+    async def test_reencoded_image_needs_correct_dimensions_and_type_in_original_thread(self):
+        from io import BytesIO
+        from PIL import Image
+        self.filename = "image.jpeg"
+        self.preview = ATTACHMENT_REPLY
+        stream = BytesIO()
+        Image.new("RGB", (25, 32)).save(stream, format="JPEG")
+        self.image_info = dict(size=501, mimetype="image/jpeg", original_w=24, original_h=32)
+        async def post():
+            return await self.reply.post(request=self.request, principal="owner@example.org",
+                text=self.preview, preview=self.preview, job_id=self.job_id,
+                chat=True, attachment=(self.filename, stream.getvalue()))
+        with self.assertRaises(EffectUncertain):
+            await post()
+        self.image_info["original_w"] = 25
+        result = await post()
+        self.assertTrue(result["delivered"])
+        self.assertEqual(result["fidelity"], "changed")
+        self.assertEqual([op for op, _ in self.requests].count("complete"), 1)
+
+    async def test_image_signatures_without_pixels_never_reach_review(self):
+        from maple.outbound_files import FileRejected
+        for name, raw in (("photo.jpg", b"\xff\xd8\xffnot a jpeg\xff\xd9"),
+                          ("image.png", b"\x89PNG\r\n\x1a\nnot an imageIEND\xaeB\x60\x82")):
+            with self.subTest(name=name), self.assertRaises(FileRejected):
+                await self.reply.post(request=self.request, principal="owner@example.org",
+                    text=ATTACHMENT_REPLY, preview=ATTACHMENT_REPLY, job_id=self.job_id,
+                    chat=True, attachment=(name, raw))
+        self.assertFalse(self.requests)
+        self.assertFalse(self.checkbox.material)
+
+    async def test_blocked_before_review_or_upload(self):
+        from unittest.mock import patch
+        from maple.outbound_files import FileRejected
+        with patch.dict("os.environ", MAPLE_OUTBOUND_FILE_TYPES="pdf,exe,bat"):
+            for name in ("script.bat", "program.exe", "invoice.PDF", "summary.txt", "page.html"):
+                with self.assertRaises(FileRejected):
+                    await self.reply.post(request=self.request, principal="owner@example.org",
+                        text=ATTACHMENT_REPLY, preview=ATTACHMENT_REPLY, job_id=self.job_id,
+                        chat=True, attachment=(name, b"MZ untrusted"))
+        self.assertFalse(self.requests)
+        self.assertFalse(self.checkbox.material)
+
+    async def test_saved_text_retries_with_its_original_filename_and_bytes(self):
+        self.filename = 'holding history.txt'
         self.preview = ATTACHMENT_REPLY
         raw = b'<p>Evidence: https://example.org/source?x=1&amp;y=2</p>\r\n'
         async def share():
