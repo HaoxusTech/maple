@@ -48,12 +48,22 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(versions[0]["source_date"], versions[1]["source_date"])
         self.assertNotEqual(versions[0]["build"], versions[1]["build"])
 
+    def test_manual_edit_visible_without_changing_build_identity(self):
+        self.assertNotIn("warning", self.source.inspect())
+        self.code.write_text("def registered(): return 17")
+        (self.root / "maple" / "private.py").write_text("registered confidential")
+        result = self.source.inspect("registered")
+        self.assertIn("return 17", result["excerpts"])
+        self.assertNotIn("confidential", result["excerpts"])
+        self.assertIn("warning", result)
+        self.assertEqual(result["release_tags"], ["v1.0"])
+
     def test_pin_and_scope(self):
         self.code.write_text("def registered(): return 20")
         self.git("commit", "-qam", "next")
         self.assertEqual(self.source.inspect()["release_tags"], ["v1.0"])
         result = self.source.inspect("registered")["excerpts"]
-        self.assertIn("return 10", result)
+        self.assertIn("return 20", result)
         self.assertNotIn("confidential", result)
         self.assertNotIn(self.rev, result)
         self.assertEqual(self.source.inspect("--help")["excerpts"], "")

@@ -84,6 +84,18 @@ privileges. Never mount that socket or credential directories into the Sandbox.
    `$INK/app.token` and `$INK/bot.token`. Set `$TEAM`, `$BOT` and `$OWNER`
    to the workspace ID, bot user ID and receipt owner's verified email.
 
+## Inspecting the running service
+
+InkBox imports its Maple package through `/opt/maple/maple`, a link to
+`/opt/maple-source/maple` in the read-only deployment checkout. Startup
+checks that both paths identify the same directory and verifies the paired
+Sandbox image. The Sandbox gets its own runtime package without the checkout.
+
+`inspect_maple` searches tracked Python files in that package on disk. The
+build label identifies the original commit. If an administrator edits a
+tracked file, the tool warns that loaded Python may differ. Rebuild and
+redeploy the pair to make a change permanent.
+
 ## Start and verify
 
 Launch each process in a separate service shell. Wait for its sockets before
