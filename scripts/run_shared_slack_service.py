@@ -316,7 +316,6 @@ async def run(args, stop):
                 raise ValueError("View requires HTTPS origin, local port, assets and private audit key")
             views = SlackViews(audit, identity, checkbox, checkbox, origin=origin, bot_token=bot_token,
                                audit_key=read_private_bytes(key_file, limit=32), assets=assets, receipts=receipts,
-                               preview_file=getattr(args, "view_preview_file", None),
                                previous_origins=getattr(args, "view_previous_origin", ()))
             app = web.Application()
             views.routes(app)
@@ -427,8 +426,8 @@ def main():
     parser.add_argument('--web-body-capture',choices=('metadata-v1','raw-v1'),default='metadata-v1',
                         help='Record web response metadata or opt into raw response bytes')
     parser.add_argument('--shared-main',default='/workspace/main')
-    parser.add_argument('--view-origin', help='Dedicated HTTPS origin for private Slack charts')
-    parser.add_argument('--view-preview-file', help='Private route published by the local View tunnel monitor')
+    parser.add_argument('--view-origin', default=os.environ.get('MAPLE_VIEW_ORIGIN'),
+                        help='Fixed public HTTPS origin for Slack boards (default MAPLE_VIEW_ORIGIN)')
     parser.add_argument('--view-previous-origin', action='append', default=[], help='Recognize older Slack cards')
     parser.add_argument('--view-port', type=int, help='Loopback port behind the HTTPS proxy')
     parser.add_argument('--view-assets', help='Trusted Maple View pane asset directory')

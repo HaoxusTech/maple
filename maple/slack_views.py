@@ -23,7 +23,6 @@ from .slack_terminal_handoff import _encoded, _origin, _PresentExecutor
 from .terminal_grants import PaneGrants
 from .terminal_web import terminal_headers
 from .view_report import valid_report
-from .trusted_secret import read_private_bytes
 
 
 @dataclass(frozen=True)
@@ -97,11 +96,9 @@ class SlackViews:
         assets,
         receipts=None,
         fixture_api=None,
-        preview_file=None,
         previous_origins=(),
     ):
         self.origin = _origin(origin)
-        self.preview_file = preview_file
         self.card_origins = {self.origin, *(_origin(value) for value in previous_origins)}
         self.headers = terminal_headers(self.origin)
         self.headers["Content-Security-Policy"] += "; frame-src 'self'"
@@ -133,16 +130,6 @@ class SlackViews:
             path = Path(assets) / name
             if path.is_file():
                 self.assets[name] = path.read_bytes()
-
-    def preview_origin(self):
-        if self.preview_file is None:
-            return self.origin
-        state = json.loads(read_private_bytes(self.preview_file, limit=512))
-        origin = state["origin"]
-        if not (re.fullmatch(r"https://[a-z0-9-]{1,63}\.trycloudflare\.com", origin)
-                and 0 <= time.time() - state["checked"] < 90):
-            raise ValueError("No recent verified View tunnel")
-        return origin
 
     def routes(self, app):
         app.router.add_get("/view/{key}", self.page)
@@ -428,14 +415,13 @@ class SlackViews:
             row.seen.append(event_id)
             snapshot = row.snapshot
         # Never derive the destination of a private grant from a Slack URL.
-        preview_origin = self.preview_origin()
         pane = Preview()
         subject = dict(principal=principal, team_id=team, user_id=user, session_id=pane.session)
         # Slack alone receives this bearer URL. The public card has no grant.
         grant = secrets.token_urlsafe(32)
         private = json.loads(_encoded(snapshot.entity))
         private["entity_payload"]["attributes"]["full_size_preview"]["preview_url"] = (
-            preview_origin + "/view/" + key + "#" + grant
+            self.origin + "/view/" + key + "#" + grant
         )
 
         async def reviewed(method, body, description):
@@ -505,16 +491,9 @@ class SlackViews:
             if not confirmed:
                 await self._forget(row, digest)
 
-    def _page_headers(self):
-        if not self.preview_file:
-            return self.headers
-        headers = terminal_headers(self.preview_origin())
-        headers["Content-Security-Policy"] += "; frame-src 'self'"
-        return headers
-
     async def page(self, request):
         return web.Response(
-            body=self.assets["index.html"], headers=self._page_headers(), content_type="text/html"
+            body=self.assets["index.html"], headers=self.headers, content_type="text/html"
         )
 
     async def asset(self, request):

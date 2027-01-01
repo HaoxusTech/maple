@@ -42,7 +42,7 @@ NEXT = dict(FIRST, source="Synthetic replay · Dec 12, 2026", rows=[["DEMO", 72]
 
 
 class Fixture:
-    async def start(self, origin="https://private.example", *, assets=None):
+    async def start(self, origin="https://private.example", *, assets=None, previous_origins=()):
         self.audit = AuditLatch(Audit())
         self.gate = CheckBox()
         self.loader = Loader(self.audit)
@@ -104,7 +104,7 @@ class Fixture:
             identity,
             self.loader,
             self.gate,
-            origin=origin,
+            origin=origin, previous_origins=previous_origins,
             bot_token=token,
             audit_key=b"k" * 32,
             assets=assets or Path(__file__).resolve().parents[1] / "plugins/maple-view/pane",
@@ -516,30 +516,21 @@ class SlackViewTest(IsolatedAsyncioTestCase):
         self.assertFalse(await f.panes.present(f.click()))
         self.assertEqual(len(f.sent), 1)
 
-    async def test_same_card_after_verified_tunnel_rotation(self):
-        import time
-        panes = self.f.panes
-        with tempfile.TemporaryDirectory() as folder:
-            path = panes.preview_file = Path(folder) / "route"
-            path.touch(mode=0o600)
-            def publish(host, age=0):
-                path.write_text(json.dumps(dict(origin=host, checked=time.time()-age)))
-            first = "https://first.trycloudflare.com"
-            second = "https://next.trycloudflare.com"
-            publish(first)
-            self.assertTrue((await self.f.grant()).startswith(first + "/view/"))
-            publish(second)
-            self.assertFalse(await panes.present(self.f.click(entity_url=second + "/view/" + self.key)))
-            url = await self.f.grant()
-            self.assertTrue(url.startswith(second + "/view/"))
-            self.assertIn("wss://next.trycloudflare.com", panes._page_headers()["Content-Security-Policy"])
-            ws = await self.connect(urlsplit(url).fragment)
-            self.assertEqual((await ws.receive_json())["report"], FIRST)
-            await ws.close()
-            for host, age in [(first, 91), (first + ".example.com", 0)]:
-                publish(host, age)
-                with self.assertRaises(ValueError):
-                    await panes.present(self.f.click())
+    async def test_old_card_uses_only_the_configured_origin_for_private_access(self):
+        f = Fixture()
+        await f.start("https://boards.example/", previous_origins=["https://old.example"])
+        self.addAsyncCleanup(f.api.close)
+        key = await f.publish()
+        self.assertEqual(f.card["url"], "https://boards.example/view/" + key)
+        self.assertFalse(await f.panes.present(f.click(entity_url="https://other.example/view/" + key)))
+        self.assertTrue(await f.panes.present(f.click(entity_url="https://old.example/view/" + key)))
+        attributes = f.sent[-1][1]["metadata"]["entity_payload"]["attributes"]
+        url = attributes["full_size_preview"]["preview_url"]
+        self.assertEqual(url.split("#")[0], f.card["url"])
+        self.assertTrue(urlsplit(url).fragment)
+        policy = f.panes.headers["Content-Security-Policy"]
+        self.assertIn("wss://boards.example", policy)
+        self.assertNotIn("old.example", policy)
 
     async def test_unused_preview_expires_before_first_connection(self):
         import time

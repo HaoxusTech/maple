@@ -144,3 +144,54 @@ Slack thread, ask for a change to the list. Verify the updated contents,
 the original session binding and delivery to the correct thread. Record
 the revision, host and redacted results. A successful build alone leaves
 this live conversation and restart check outstanding.
+
+## Optional Slack boards on a fixed URL
+
+Skip this section for chat alone. For boards, use a dedicated HTTPS origin
+you control. Any reverse proxy with WebSocket support works. Keep all
+deployment values outside Git and use the operator's own account.
+
+1. Install [Maple View](https://github.com/HaoxusTech/maple-plugin-view)
+   using the [plugin guide](INDEPENDENT_PLUGINS.md). In a trusted checkout
+   of View, run `npm ci` and `npm run build`. Mount the resulting `dist-pane`
+   directory read-only in InkBox. Set `PANE` to its absolute path there.
+2. As InkBox, create a private 32-byte key once, for example with
+   `(umask 077; set -C; head -c 32 /dev/urandom > "$INK/view.key")`.
+   Reuse this file across restarts. Never print it or mount it in the Sandbox.
+3. Set the fixed origin in the Slack service environment. Replace the
+   example with your own hostname. Include HTTPS and omit paths and queries.
+
+   ```sh
+   export MAPLE_VIEW_ORIGIN=https://boards.example.org
+   ```
+
+   Append these options to the shared Slack service command above.
+
+   ```sh
+   --view-port 18444 --view-assets "$PANE" --view-audit-key-file "$INK/view.key"
+   ```
+
+   An explicit `--view-origin` overrides the environment. Remove any
+   `--view-preview-file` option. For a migration, repeat
+   `--view-previous-origin` for each former origin whose cards you trust.
+   New private preview links always use the configured current origin.
+4. Forward only the View listener. Run the proxy in the same network
+   namespace as InkBox so it can reach loopback. For example, configure
+   the [ngrok agent](https://dashboard.ngrok.com/get-started/share-localhost)
+   with a protected credential outside the repo and reserve a stable URL.
+   In that namespace, run the following with the same origin setting.
+
+   ```sh
+   ngrok http http://127.0.0.1:18444 --url "$MAPLE_VIEW_ORIGIN" --inspect=false
+   ```
+
+   Keep the agent running across restarts. A browser warning or sign-in
+   page can prevent embedded previews. Check the URL in a fresh browser
+   and use a domain that serves the pane directly.
+5. In your Slack app's preview settings, register the exact hostname.
+   Verify `/view-assets/pane.css` serves CSS and the WebSocket upgrade
+   passes through. Send a chart request in a real Slack DM. Open the card
+   once, ask for a correction and verify the open board updates. Restart
+   the service and open the original card again. Only retire the old proxy
+   and its allowed domain after this succeeds. Keep access links and
+   browser fragments out of logs and support reports.
