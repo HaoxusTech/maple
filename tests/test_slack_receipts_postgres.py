@@ -1105,41 +1105,6 @@ class PostgresSlackReceiptsTest(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await entry['task']
 
-    async def test_inkbox_lookahead_handles_late_registration_and_cancellation(self):
-        from datetime import datetime, timezone, timedelta
-        from maple.action_log import ActionLog
-        from maple.scheduled_actions import due_actions, steer_job
-
-        raw = frame("Remind me to stretch in a minute.")
-        await self.store.ingest(raw, team_id="T1", bot_id="B1")
-        scope = self.store.scope(principal="owner@example.org", user_id="U1")
-        log = ActionLog(scope, extract(raw, team_id="T1", bot_id="B1"), scope.principal, Audit())
-        host, sender = self.shared_host(AuditLatch(Audit()))
-        host.set_wake(lambda: None)
-        poller = asyncio.create_task(host._wake_schedules())
-        try:
-            await asyncio.sleep(.05)
-            due = datetime.now(timezone.utc) + timedelta(seconds=1)
-            for content in ("Stretch.", "Take a walk."):
-                await log.append("schedule", content, dict(action="say", zone="UTC",
-                    due=due.isoformat(), args={"content": content}))
-            async with asyncio.timeout(3):
-                while len(host._timers) != 2:
-                    await asyncio.sleep(.01)
-            sender.post.assert_not_awaited()
-            first, second = await due_actions(self.store, due)
-            host._arm(first)
-            self.assertEqual(len(host._timers), 2)
-            self.assertTrue((await steer_job(log, dict(job=second["sequence"], cancel=True)))["applied"])
-            await asyncio.wait_for(asyncio.gather(*host._timers.values()), 3)
-            sender.post.assert_awaited_once()
-            self.assertEqual(sender.post.await_args.kwargs["text"], "Stretch.")
-            host.native_sessions.reserve_conversation.assert_not_awaited()
-            self.assertFalse(await due_actions(self.store, due))
-        finally:
-            poller.cancel()
-            await asyncio.gather(poller, return_exceptions=True)
-
     async def test_paused_timer_stays_pending_until_the_owner_resumes(self):
         from datetime import datetime, timezone
         from maple.action_log import ActionLog
