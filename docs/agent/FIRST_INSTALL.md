@@ -200,9 +200,22 @@ deployment values outside Git and use the operator's own account.
    for the exact hostname in `MAPLE_VIEW_ORIGIN` to the listener above.
    Leave WebSockets enabled. Store the connector token in a protected file
    outside Git readable only by the connector's user. Set `TUNNEL_TOKEN_FILE`
-   to its absolute path and `NETWORK_OWNER` to the stable Docker container
-   whose network namespace InkBox shares. If InkBox owns the network itself,
-   recreate this connector when replacing InkBox.
+   to its absolute path.
+
+   **Host-run InkBox (the setup above).** Install the
+   [cloudflared CLI](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)
+   on the same Linux host. Run this as the connector user in a separate
+   terminal, or supervise the same command for unattended restarts.
+
+   ```sh
+   curl -fsS http://127.0.0.1:18444/view-assets/pane.css -o /dev/null
+   cloudflared tunnel --no-autoupdate run --token-file "${TUNNEL_TOKEN_FILE:?}"
+   ```
+
+   **Containerized InkBox only.** Instead of the host command, set
+   `NETWORK_OWNER` to the container owning InkBox's network namespace.
+   Give the connector UID read access to the token file. Recreate the
+   connector when replacing that network owner.
 
    ```sh
    docker run -d --name maple-view-tunnel --restart unless-stopped \
