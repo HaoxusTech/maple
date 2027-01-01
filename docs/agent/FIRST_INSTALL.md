@@ -187,19 +187,35 @@ deployment values outside Git and use the operator's own account.
    `--view-preview-file` option. For a migration, repeat
    `--view-previous-origin` for each former origin whose cards you trust.
    New private preview links always use the configured current origin.
-4. Forward only the View listener. Run the proxy in the same network
-   namespace as InkBox so it can reach loopback. For example, configure
-   the [ngrok agent](https://dashboard.ngrok.com/get-started/share-localhost)
-   with a protected credential outside the repo and reserve a stable URL.
-   In that namespace, run the following with the same origin setting.
+4. Forward only the View listener at `http://127.0.0.1:18444`. The same
+   hostname serves the page, assets and WebSocket. Run the proxy in the
+   network namespace that owns the listener.
+
+   For a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/),
+   use an existing active domain in your Cloudflare account. A named tunnel
+   alone does not supply a public hostname. If the account has no domain,
+   stop before changing the Slack settings. Do not use a rotating Quick Tunnel.
+
+   Create a remotely managed tunnel. Add one published application route
+   for the exact hostname in `MAPLE_VIEW_ORIGIN` to the listener above.
+   Leave WebSockets enabled. Store the connector token in a protected file
+   outside Git readable only by the connector's user. Set `TUNNEL_TOKEN_FILE`
+   to its absolute path and `NETWORK_OWNER` to the stable Docker container
+   whose network namespace InkBox shares. If InkBox owns the network itself,
+   recreate this connector when replacing InkBox.
 
    ```sh
-   ngrok http http://127.0.0.1:18444 --url "$MAPLE_VIEW_ORIGIN" --inspect=false
+   docker run -d --name maple-view-tunnel --restart unless-stopped \
+     --network "container:${NETWORK_OWNER:?}" --cap-drop ALL \
+     --security-opt no-new-privileges \
+     --mount "type=bind,src=${TUNNEL_TOKEN_FILE:?},dst=/run/tunnel-token,readonly" \
+     cloudflare/cloudflared:latest tunnel --no-autoupdate run --token-file /run/tunnel-token
    ```
 
-   Keep the agent running across restarts. A browser warning or sign-in
-   page can prevent embedded previews. Check the URL in a fresh browser
-   and use a domain that serves the pane directly.
+   Alternatively, an existing ngrok endpoint can serve the same listener
+   with `ngrok http http://127.0.0.1:18444 --url "$MAPLE_VIEW_ORIGIN" --inspect=false`.
+   The free ngrok browser warning can block Slack. Check that a fresh
+   browser receives the viewer directly before switching over.
 5. In your Slack app's preview settings, register the exact hostname.
    Verify `/view-assets/pane.css` serves CSS and the WebSocket upgrade
    passes through. Send a chart request in a real Slack DM. Open the card
