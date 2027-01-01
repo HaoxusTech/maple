@@ -20,7 +20,6 @@ RUN python3 -m venv --system-site-packages /opt/maple-venv \
        -r config/slack-sdk-qualification.txt -r config/audit-crypto-qualification.txt \
        -r config/postgres-qualification.txt -r config/web-http2-qualification.txt -r config/mcp-qualification.txt
 ENV PATH="/opt/maple-venv/bin:$PATH"
-COPY maple/ maple/
 COPY README.md README.md
 COPY templates/private-workspace/README.md templates/private-workspace/README.md
 COPY config/codex.lock.json config/codex.lock.json
@@ -74,11 +73,14 @@ RUN ln -s /opt/maple/scripts/local_git_propose.py /usr/bin/maple-local-git \
     && chmod 0755 /usr/bin/gh /usr/bin/maple-github /usr/bin/maple-web /usr/bin/maple-event /usr/bin/maple-apt /usr/bin/maple-submodule /usr/bin/maple-decision-note /usr/bin/maple-audit-history /usr/bin/maple-review-evidence /usr/bin/maple-github-publish /usr/bin/maple-local-git /usr/bin/maple-workspace-publish /usr/bin/maple-sandbox \
     && chmod 0755 /opt/maple/scripts/apt.py \
     && install -d -m 0755 /opt/maple/bin \
-    && for command in apt apt-get maple-apt pip pip3 npm npx; do ln -s ../scripts/apt.py "/opt/maple/bin/$command"; done \
-    && python3 -m compileall -q maple
+    && for command in apt apt-get maple-apt pip pip3 npm npx; do ln -s ../scripts/apt.py "/opt/maple/bin/$command"; done
 USER maple
 
 FROM base AS runtime
+COPY maple/ maple/
+USER root
+RUN python3 -m compileall -q maple
+USER maple
 CMD ["python3", "-m", "scripts.run_worker_service", "--help"]
 
 # Both roles use the same committed build context. Only InkBox receives Git.
@@ -86,7 +88,7 @@ FROM runtime AS sandbox
 ARG MAPLE_REVISION
 LABEL org.opencontainers.image.revision=$MAPLE_REVISION maple.role=sandbox
 
-FROM runtime AS deployment-source
+FROM base AS deployment-source
 ARG MAPLE_REVISION
 USER root
 COPY .maple-source.bundle /tmp/source.bundle
@@ -95,7 +97,7 @@ RUN git clone --quiet --no-checkout /tmp/source.bundle /opt/maple-source \
     && test "$(git -C /opt/maple-source rev-parse HEAD)" = "$MAPLE_REVISION" \
     && git -C /opt/maple-source remote remove origin \
     && chmod -R a-w /opt/maple-source
-FROM runtime AS deployment
+FROM base AS deployment
 ARG MAPLE_REVISION
 ARG MAPLE_SANDBOX_IMAGE
 LABEL maple.sandbox-image=$MAPLE_SANDBOX_IMAGE
@@ -103,12 +105,13 @@ COPY --from=deployment-source /opt/maple-source /opt/maple-source
 USER root
 RUN git config --system --add safe.directory /opt/maple-source \
     && test -n "$MAPLE_SANDBOX_IMAGE" && printf '%s\n' "$MAPLE_SANDBOX_IMAGE" > /etc/maple-sandbox-image \
-    && diff -qr --exclude='__pycache__' --exclude='*.pyc' /opt/maple/maple /opt/maple-source/maple
+    && ln -s /opt/maple-source/maple /opt/maple/maple
 USER maple
+CMD ["python3", "-m", "scripts.run_worker_service", "--help"]
 ENV MAPLE_REVISION=$MAPLE_REVISION
 LABEL org.opencontainers.image.revision=$MAPLE_REVISION
 
-FROM base AS qualification
+FROM runtime AS qualification
 COPY config/terminal-viewer.lock.json config/terminal-fit.lock.json config/
 COPY tests/ tests/
 COPY scripts/ scripts/
