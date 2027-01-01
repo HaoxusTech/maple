@@ -156,3 +156,83 @@ Slack thread, ask for a change to the list. Verify the updated contents,
 the original session binding and delivery to the correct thread. Record
 the revision, host and redacted results. A successful build alone leaves
 this live conversation and restart check outstanding.
+
+## Optional Slack boards on a fixed URL
+
+Skip this section for chat alone. For boards, use a dedicated HTTPS origin
+you control. Any reverse proxy with WebSocket support works. Keep all
+deployment values outside Git and use the operator's own account.
+
+1. Install [Maple View](https://github.com/HaoxusTech/maple-plugin-view)
+   using the [plugin guide](INDEPENDENT_PLUGINS.md). In a trusted checkout
+   of View, run `npm ci` and `npm run build`. Mount the resulting `dist-pane`
+   directory read-only in InkBox. Set `PANE` to its absolute path there.
+2. As InkBox, create a private 32-byte key once, for example with
+   `(umask 077; set -C; head -c 32 /dev/urandom > "$INK/view.key")`.
+   Reuse this file across restarts. Never print it or mount it in the Sandbox.
+3. Set the fixed origin in the Slack service environment. Replace the
+   example with your own hostname. Include HTTPS and omit paths and queries.
+
+   ```sh
+   export MAPLE_VIEW_ORIGIN=https://boards.example.org
+   ```
+
+   Append these options to the shared Slack service command above.
+
+   ```sh
+   --view-port 18444 --view-assets "$PANE" --view-audit-key-file "$INK/view.key"
+   ```
+
+   An explicit `--view-origin` overrides the environment. Remove any
+   `--view-preview-file` option. For a migration, repeat
+   `--view-previous-origin` for each former origin whose cards you trust.
+   New private preview links always use the configured current origin.
+4. Forward only the View listener at `http://127.0.0.1:18444`. The same
+   hostname serves the page, assets and WebSocket. Run the proxy in the
+   network namespace that owns the listener.
+
+   For a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/),
+   use an existing active domain in your Cloudflare account. A named tunnel
+   alone does not supply a public hostname. If the account has no domain,
+   stop before changing the Slack settings. Do not use a rotating Quick Tunnel.
+
+   Create a remotely managed tunnel. Add one published application route
+   for the exact hostname in `MAPLE_VIEW_ORIGIN` to the listener above.
+   Leave WebSockets enabled. Store the connector token in a protected file
+   outside Git readable only by the connector's user. Set `TUNNEL_TOKEN_FILE`
+   to its absolute path.
+
+   **Host-run InkBox (the setup above).** Install the
+   [cloudflared CLI](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)
+   on the same Linux host. Run this as the connector user in a separate
+   terminal, or supervise the same command for unattended restarts.
+
+   ```sh
+   curl -fsS http://127.0.0.1:18444/view-assets/pane.css -o /dev/null
+   cloudflared tunnel --no-autoupdate run --token-file "${TUNNEL_TOKEN_FILE:?}"
+   ```
+
+   **Containerized InkBox only.** Instead of the host command, set
+   `NETWORK_OWNER` to the container owning InkBox's network namespace.
+   Give the connector UID read access to the token file. Recreate the
+   connector when replacing that network owner.
+
+   ```sh
+   docker run -d --name maple-view-tunnel --restart unless-stopped \
+     --network "container:${NETWORK_OWNER:?}" --cap-drop ALL \
+     --security-opt no-new-privileges \
+     --mount "type=bind,src=${TUNNEL_TOKEN_FILE:?},dst=/run/tunnel-token,readonly" \
+     cloudflare/cloudflared:latest tunnel --no-autoupdate run --token-file /run/tunnel-token
+   ```
+
+   Alternatively, an existing ngrok endpoint can serve the same listener
+   with `ngrok http http://127.0.0.1:18444 --url "$MAPLE_VIEW_ORIGIN" --inspect=false`.
+   The free ngrok browser warning can block Slack. Check that a fresh
+   browser receives the viewer directly before switching over.
+5. In your Slack app's preview settings, register the exact hostname.
+   Verify `/view-assets/pane.css` serves CSS and the WebSocket upgrade
+   passes through. Send a chart request in a real Slack DM. Open the card
+   once, ask for a correction and verify the open board updates. Restart
+   the service and open the original card again. Only retire the old proxy
+   and its allowed domain after this succeeds. Keep access links and
+   browser fragments out of logs and support reports.
