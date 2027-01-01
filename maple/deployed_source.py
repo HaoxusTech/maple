@@ -1,4 +1,4 @@
-"""Read only the installed commit. The agent cannot select a ref or file."""
+"""Read the installed Python package from its read-only checkout. The agent cannot select a ref or file."""
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -30,18 +30,20 @@ class DeployedSource:
         return cls(root, revision, {"build": build, "release_tags": released, "source_date": date})
 
     def inspect(self, query=None):
+        version = dict(self.version)
+        if _git(self.root, "diff", "--name-only", "--no-ext-diff", self.revision, "--", "maple/*.py"):
+            version["warning"] = "Installed files differ from the build. Loaded code may differ until restart."
         if query is None:
-            return self.version
+            return version
         # Only tracked runtime code. Even a host checkout can change after boot.
         try:
-            matches = _git(self.root, "grep", "-I", "-i", "-n", "-F", "-m", "2",
-                           "-C", "3", "-e", query, self.revision, "--", "maple/*.py")
+            excerpts = _git(self.root, "grep", "-I", "-i", "-n", "-F", "-m", "2",
+                           "-C", "3", "-e", query, "--", "maple/*.py")
         except subprocess.CalledProcessError as error:
             if error.returncode != 1:
                 raise
-            matches = ""
-        excerpts = matches.replace(self.revision + ":", "")
-        return {**self.version, "excerpts": excerpts[:12000], "truncated": len(excerpts) > 12000}
+            excerpts = ""
+        return {**version, "excerpts": excerpts[:12000], "truncated": len(excerpts) > 12000}
 
 
 async def running_source(host):
@@ -52,6 +54,8 @@ async def running_source(host):
         if pin.read_text().strip() != image:
             raise ValueError("Wrong Sandbox image for this deployment")
         root = Path("/opt/maple-source")
+        if not (root / "maple").samefile(Path(__file__).parent):
+            raise ValueError("InkBox must run the inspected Maple package")
         revision = os.environ["MAPLE_REVISION"]
     else:
         root = Path(__file__).resolve().parents[1]
